@@ -147,3 +147,89 @@ def religar(db: Database, saida: Path, extras: list[Path]) -> Religacao:
         db.set_episode_root(int(r["id"]), str(achou))
         out.religados.append({"episodeId": int(r["id"]), "de": str(antigo), "para": str(achou)})
     return out
+
+
+def _norm(p: Path) -> str:
+    return str(p).rstrip("\\/").lower()
+
+
+def _favoritos(db: Database, episode_id: int) -> int:
+    with db.connect() as c:
+        try:
+            return int(c.execute(
+                "SELECT COUNT(*) FROM favorite f JOIN shot s ON s.id = f.shot_id WHERE s.episode_id=?",
+                (episode_id,),
+            ).fetchone()[0])
+        except Exception:
+            return 0
+
+
+def tirar_sobras(db: Database, pastas) -> list[dict]:
+    r"""Tira do histórico o episódio sem pasta que é SOBRA de outro.
+
+    O FAAH (12/2026) via "Um episódio sumiu do disco" com o episódio inteiro
+    na pasta do lado: o registro "Diários de uma Apotecária S01E01" apontava
+    pra `D:\Animes\Diários de uma Apotecária\S01E01`, que nunca mais
+    existiu, e o MESMO episódio estava inteiro em outro registro, na pasta
+    `The Apothecary Diaries\S01E01` — pra onde a memória de pastas manda esse
+    nome hoje. Uma análise repetida deixou a linha velha pra trás, e o aviso
+    mandava ele procurar uma coisa que nunca sumiu.
+
+    É sobra quando o episódio (mesma temporada, número e tipo) já está num
+    registro vivo, achado por um destes caminhos:
+      - o mesmo vídeo de origem;
+      - a pasta onde a memória de pastas põe aquele nome hoje, com o mesmo
+        nome de episódio (`S01E01`), na mesma pasta de saída.
+
+    Só sai do histórico (não há pasta pra apagar), e nunca com favorito: o que
+    a pessoa marcou não some calado.
+    """
+    with db.connect() as c:
+        linhas = [
+            dict(r) for r in c.execute(
+                "SELECT e.id, e.season, e.episode, e.kind, e.source_file, e.output_root, "
+                "a.title AS anime_title FROM episode e JOIN anime a ON a.id = e.anime_id "
+                "WHERE e.output_root IS NOT NULL"
+            )
+        ]
+    vivas: dict[str, dict] = {}
+    perdidas: list[dict] = []
+    for r in linhas:
+        if Path(str(r["output_root"])).is_dir():
+            vivas[_norm(Path(str(r["output_root"])))] = r
+        else:
+            perdidas.append(r)
+    if not perdidas:
+        return []
+
+    def mesmo(a: dict, b: dict) -> bool:
+        return (int(a["season"]), int(a["episode"]), a["kind"] or "") == (
+            int(b["season"]), int(b["episode"]), b["kind"] or "")
+
+    por_fonte: dict[str, list[dict]] = {}
+    for r in vivas.values():
+        if r["source_file"]:
+            por_fonte.setdefault(str(r["source_file"]).lower(), []).append(r)
+
+    tiradas: list[dict] = []
+    for r in perdidas:
+        antiga = Path(str(r["output_root"]))
+        dono = next(
+            (v for v in por_fonte.get(str(r["source_file"] or "").lower(), []) if mesmo(v, r)),
+            None,
+        )
+        if dono is None and antiga.name:
+            nomes = {pastas.folder_for_name(r["anime_title"] or ""),
+                     pastas.folder_for_name(antiga.parent.name)} - {None, ""}
+            for nome in nomes:
+                v = vivas.get(_norm(antiga.parent.parent / nome / antiga.name))
+                if v is not None and mesmo(v, r):
+                    dono = v
+                    break
+        if dono is None or _favoritos(db, int(r["id"])):
+            continue
+        db.delete_episode(int(r["id"]))
+        tiradas.append({"episodeId": int(r["id"]), "era": str(antiga), "fica": str(dono["output_root"])})
+        print(f"[Biblioteca] sobra tirada do histórico: {antiga} (o episódio está em {dono['output_root']})",
+              flush=True)
+    return tiradas

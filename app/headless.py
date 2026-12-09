@@ -398,6 +398,56 @@ def _bounds_source(episode_root: Path) -> str | None:
     return data.get("source") if isinstance(data, dict) else None
 
 
+def _arrumar_sumidos(db, cfg) -> None:
+    """Episódio com a pasta fora do lugar, resolvido sem perguntar nada.
+
+    1. `tirar_sobras`: o mesmo episódio já inteiro em outro registro (o caso
+       da Apotecária do FAAH, 12/2026) — a linha velha sai do histórico.
+    2. `religar`: a pasta só mudou de lugar dentro de onde a Biblioteca mora
+       (as duas pastas de saída e as pastas dos animes) — o caminho é religado.
+
+    A procura do passo 2 varre pastas no disco, então roda UMA vez por
+    conjunto de sumidos: o que já foi procurado e não achou fica anotado em
+    `sumidos_procurados.json` e só volta a ser procurado pelo botão.
+    """
+    from .storage.anime_folders import AnimeFolderStore
+    from .storage.reencontrar import religar, tirar_sobras
+
+    tirar_sobras(db, AnimeFolderStore(cfg.cache_path))
+    perdidos = sorted(
+        int(r["id"]) for r in db.all_episode_roots()
+        if r["output_root"] and not Path(str(r["output_root"])).is_dir()
+    )
+    if not perdidos:
+        return
+    memo = cfg.cache_path / "sumidos_procurados.json"
+    try:
+        ja = set(json.loads(memo.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        ja = set()
+    if set(perdidos) <= ja:
+        return
+    # A pasta de filmes (1.39.3) não é campo do Config: mora só no JSON.
+    extras: list[Path] = []
+    try:
+        from .config import CONFIG_FILE
+
+        filme = json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("output_dir_filme")
+    except Exception:
+        filme = None
+    if filme:
+        extras.append(Path(filme))
+    religar(db, cfg.output_path, extras)
+    restantes = [
+        int(r["id"]) for r in db.all_episode_roots()
+        if r["output_root"] and not Path(str(r["output_root"])).is_dir()
+    ]
+    try:
+        memo.write_text(json.dumps(sorted(set(restantes) | ja)), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _recent() -> None:
     """Episódios já analisados, pro usuário reabrir sem reprocessar."""
     from .config import Config
@@ -419,6 +469,13 @@ def _recent() -> None:
         copia_do_dia(cfg.cache_path / "index.db")
     except Exception:
         pass  # sem espaço ou permissão: a lista não pode deixar de abrir
+
+    # Antes de dizer que um episódio sumiu, procurar: a pasta que só mudou de
+    # lugar é religada, e a linha que é sobra de outro registro sai.
+    try:
+        _arrumar_sumidos(db, cfg)
+    except Exception:
+        pass  # oportunista, como o backfill: a lista tem que abrir
 
     marcadas = marcadas_por_episodio(db)
     from .storage.metadata_writer import marcar_broll_no_json

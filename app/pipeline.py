@@ -425,18 +425,169 @@ def _embed_em_paralelo(motores: list, rostos_por_pos: dict) -> dict:
     return saida
 
 
+class _CcipAdiantado:
+    """Os vetores CCIP dos rostos, calculados ENQUANTO o corte e a previa rodam.
+
+    A segunda opiniao (veto) e a repescagem embedavam rostos na CPU so no fim
+    da analise: no S01E24 da Apotecaria (07/12/2026) foram 70 s conferindo 180
+    decisoes e mais 34 s de repescagem, com a barra parada no 99% -- a
+    "travada no final" que o FAAH reclamou de novo em 12/2026.
+
+    Os rostos que as duas vao pedir ja sao conhecidos assim que a previa acha
+    os boxes de cada cena: os `max_veto` primeiros na ordem do face_refs (o
+    que o veto compara) e os `max_repesca` maiores (o que a repescagem usa).
+    Eles entram numa fila e as sessoes do CCIP trabalham por tras, com a CPU
+    que o NVENC e a GPU deixam livre. No fim sobra consultar o dicionario.
+
+    Os vetores sao os MESMOS de antes: mesmo recorte (crops_from_boxes, o
+    mesmo padding), mesmo modelo, lote de 1. Rosto que nao estiver aqui (o
+    CCIP falhou, a previa nao rodou) e calculado na hora, como sempre foi.
+    """
+
+    def __init__(self, por_tras: "_CcipPorTras", pad: float, max_veto: int, max_repesca: int) -> None:
+        import queue
+        import threading
+
+        self.por_tras = por_tras
+        self.pad = pad
+        self.max_veto = max_veto
+        self.max_repesca = max_repesca
+        #: (nome do keyframe, box) -> vetor CCIP
+        self.vet: dict[tuple[str, tuple[int, int, int, int]], np.ndarray] = {}
+        self._fila: "queue.Queue" = queue.Queue()
+        self._vistos: set = set()
+        self._trava = threading.Lock()
+        self.enfileirados = 0
+        self.feitos = 0
+        self._fechado = False
+        self._acabou = threading.Event()
+        self._despachante = None
+
+    @staticmethod
+    def chave(kf_path, box) -> tuple[str, tuple[int, int, int, int]]:
+        return (Path(kf_path).name, tuple(int(v) for v in box))
+
+    # --- produtor (thread da previa) ---
+
+    def cena(self, kfs: list[Path], kf_cache: FeatureCache, imagens: dict) -> None:
+        """Escolhe os rostos de UMA cena e poe na fila. Chamado pela previa
+        logo depois de ela gravar os boxes da cena no cache."""
+        refs: list[tuple[Path, np.ndarray]] = []
+        for p in kfs:
+            boxes = kf_cache.get(p, "boxes")
+            embs = kf_cache.get(p, "embs")
+            # O mesmo filtro do face_refs da analise: keyframe sem rosto ou
+            # sem embedding nao entra.
+            if boxes is None or not len(boxes) or embs is None or not embs.size:
+                continue
+            for bi in range(min(len(boxes), len(embs))):
+                refs.append((p, boxes[bi]))
+        if not refs:
+            return
+        escolha = refs[: self.max_veto] + sorted(
+            refs, key=lambda r: -(float(r[1][2]) * float(r[1][3]))
+        )[: self.max_repesca]
+        from .matching.face_detector import crops_from_boxes
+
+        for p, b in escolha:
+            k = self.chave(p, b)
+            if k in self._vistos:
+                continue
+            img = imagens.get(p)
+            if img is None:
+                continue
+            crops, _ = crops_from_boxes(img, [tuple(int(v) for v in b)], self.pad)
+            if not crops:
+                continue
+            self._vistos.add(k)
+            self._fila.put((k, crops[0]))
+            self.enfileirados += 1
+        self._garantir_despachante()
+
+    def fechar(self) -> None:
+        """A previa acabou: nao entra mais nada na fila."""
+        self._fechado = True
+        self._garantir_despachante()
+
+    # --- consumidores ---
+
+    def _garantir_despachante(self) -> None:
+        import threading
+
+        if self._despachante is not None:
+            return
+        # Daemon pelo mesmo motivo do _CcipPorTras: uma analise que para
+        # cedo nao pode ficar presa esperando a fila.
+        self._despachante = threading.Thread(target=self._rodar, name="ccip-adiantado", daemon=True)
+        self._despachante.start()
+
+    def _rodar(self) -> None:
+        import queue
+        import threading
+
+        try:
+            engine = self.por_tras.engine()
+            if not engine.disponivel:
+                return
+            motores = self.por_tras.motores(engine)
+
+            def trabalhar(motor) -> None:
+                while True:
+                    lote = []
+                    try:
+                        lote.append(self._fila.get(timeout=0.2))
+                    except queue.Empty:
+                        if self._fechado and self._fila.empty():
+                            return
+                        continue
+                    while len(lote) < 4:
+                        try:
+                            lote.append(self._fila.get_nowait())
+                        except queue.Empty:
+                            break
+                    V = motor.embed([c for _, c in lote], batch=1)
+                    with self._trava:
+                        for (k, _), v in zip(lote, V):
+                            self.vet[k] = np.asarray(v, dtype=np.float32)
+                        self.feitos += len(lote)
+
+            ts = [threading.Thread(target=trabalhar, args=(m,), daemon=True) for m in motores]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        except Exception as e:  # noqa: BLE001 -- o que faltar e calculado na hora
+            print(f"[CCIP] adiantado falhou: {e}", flush=True)
+        finally:
+            self._acabou.set()
+
+    def esperar(self, cb: ProgressCb | None = None, stage: str = "second_pass") -> None:
+        """Espera a fila esvaziar (chamado da thread principal, que e quem
+        pode falar com a tela)."""
+        self.fechar()
+        while not self._acabou.wait(0.5):
+            if cb is not None and self.enfileirados:
+                cb(stage, -1.0, f"Conferindo rostos: {self.feitos} de {self.enfileirados}")
+
+    def vetor(self, kf_path, box) -> np.ndarray | None:
+        return self.vet.get(self.chave(kf_path, box))
+
+
 class _Previa:
     """A previa das features do reconhecimento enquanto o NVENC corta: comeca
     quando os keyframes ficam prontos (cut_all_shots chama `comecar`), numa
     thread com os modelos da analise. `terminar` espera e devolve o cache."""
 
-    def __init__(self, pipeline: "Pipeline", get_engine, get_face_det, feat_meta: dict) -> None:
+    def __init__(self, pipeline: "Pipeline", get_engine, get_face_det, feat_meta: dict,
+                 adiantado: _CcipAdiantado | None = None) -> None:
         import threading
 
         self.pipeline = pipeline
         self.get_engine = get_engine
         self.get_face_det = get_face_det
         self.feat_meta = feat_meta
+        #: Os rostos que o CCIP vai pedir no fim, calculados por tras.
+        self.adiantado = adiantado
         self.parar = threading.Event()
         self.thread = None
         self.cache: FeatureCache | None = None
@@ -458,7 +609,8 @@ class _Previa:
             t0 = _t.perf_counter()
             try:
                 self.feitas = self.pipeline._previa_das_features(
-                    [k for k in ordem if k], self.cache, self.get_engine, self.get_face_det, self.parar
+                    [k for k in ordem if k], self.cache, self.get_engine, self.get_face_det, self.parar,
+                    adiantado=self.adiantado,
                 )
                 print(f"[CorteCenas] previa das features: {self.feitas} cenas em "
                       f"{_t.perf_counter() - t0:.1f}s (durante o corte)", flush=True)
@@ -599,8 +751,16 @@ class Pipeline:
         # roda enquanto os clipes ainda estão sendo cortados.
         get_engine, get_face_det = self._lazy_models(_so_na_thread_principal(cb))
         feat_meta = self._feature_meta()
-        previa = _Previa(self, get_engine, get_face_det, feat_meta) if (
-            not use_ai_recognition and not cfg.skip_credit_shots
+        # Os rostos que o CCIP vai conferir no fim já são calculados por trás,
+        # cena por cena, enquanto a prévia anda (ver _CcipAdiantado).
+        from .matching.repescagem import ROSTOS_POR_CENA
+
+        com_previa = not use_ai_recognition and not cfg.skip_credit_shots
+        self._ccip_adiantado = _CcipAdiantado(
+            self._ccip_por_tras, cfg.face_crop_padding, cfg.ccip_max_faces, ROSTOS_POR_CENA
+        ) if com_previa and self._ccip_por_tras is not None else None
+        previa = _Previa(self, get_engine, get_face_det, feat_meta, self._ccip_adiantado) if (
+            com_previa
         ) else None
         try:
             episode_root, metadata_dir, cut_results = self._prepare_shots(
@@ -1105,6 +1265,24 @@ class Pipeline:
             )
         if cfg.skip_credit_shots:
             print(f"[CorteCenas] Shots ignorados por créditos/texto: {credit_shots}/{total}")
+
+        # A busca por cena (CLIP, na GPU) só precisa dos quadros que o corte
+        # já deixou no disco: começa aqui, junto com a conferência dos rostos
+        # (CCIP, na CPU), e o _finalize_episode só espera ela acabar. Quando
+        # ela começava depois da repescagem, ficava ~11 s sozinha no 99%.
+        self._indice_cedo = None
+        if not benchmark:
+            import threading
+
+            fio = threading.Thread(
+                target=self._indexar_cenas,
+                args=(lambda *_a, **_k: None, episode_root, cut_results),
+                name="indice", daemon=True,
+            )
+            fio.start()
+            # Com a pasta junto: uma análise cancelada no meio não pode
+            # entregar a busca dela pro episódio seguinte.
+            self._indice_cedo = (Path(episode_root), fio)
 
         # === Veto do CCIP nas decisões apertadas ===
         # Vem ANTES da segunda passada de propósito: as cenas identificadas
@@ -1690,6 +1868,17 @@ class Pipeline:
             pos for pos, cid, _ in apertadas
             if pos not in vetores_da_cena and pos in por_pos and juiz.conhece(cid)
         })
+        adiantado = getattr(self, "_ccip_adiantado", None)
+        if faltam and adiantado is not None:
+            # Calculados por trás durante o corte: aqui é só consultar.
+            adiantado.esperar(cb)
+            for pos in faltam:
+                v = self._vetores_adiantados(
+                    adiantado, kf_cache, por_pos[pos].face_refs, cfg.ccip_max_faces
+                )
+                if v is not None:
+                    vetores_da_cena[pos] = v
+            faltam = [pos for pos in faltam if pos not in vetores_da_cena]
         if faltam:
             rostos_por_pos = {
                 pos: self._crops_de(kf_cache, por_pos[pos].face_refs, cfg.face_crop_padding,
@@ -1725,6 +1914,29 @@ class Pipeline:
         cb("second_pass", -1.0,
            f"CCIP derrubou {derrubadas} identificações duvidosas ({etiqueta})")
         return juiz
+
+    @staticmethod
+    def _vetores_adiantados(
+        adiantado: _CcipAdiantado, kf_cache: FeatureCache, face_refs: list, maximo: int
+    ) -> np.ndarray | None:
+        """Os vetores dos MESMOS rostos que `_crops_de` recortaria, tirados do
+        que o CCIP calculou por trás. None se faltar algum: aí a cena é
+        calculada na hora, inteira, como antes."""
+        saida: list[np.ndarray] = []
+        for fr in face_refs or []:
+            if len(saida) >= maximo:
+                break
+            if not fr:
+                continue
+            kf_path, bi = fr
+            boxes = kf_cache.get(Path(kf_path), "boxes")
+            if boxes is None or bi >= len(boxes):
+                continue
+            v = adiantado.vetor(kf_path, boxes[bi])
+            if v is None:
+                return None
+            saida.append(v)
+        return np.stack(saida).astype(np.float32) if saida else None
 
     @staticmethod
     def _crops_de(
@@ -1835,6 +2047,17 @@ class Pipeline:
             if anime_id is None:
                 return
             rep = Repescador(self.db, anime_id, self._ccip_repescagem, motores, progresso)
+            adiantado = getattr(self, "_ccip_adiantado", None)
+            if adiantado is not None and episode_id in rep.raizes:
+                # Os rostos deste episódio já foram calculados por trás: entram
+                # no cache da repescagem e ela só calcula o que faltar.
+                from .matching.repescagem import _chave
+
+                adiantado.esperar(cb, "organize")
+                cache = rep._cache(episode_id)
+                for (n, b), v in adiantado.vet.items():
+                    cache.vet[_chave(n, b)] = v
+                cache.sujo = cache.sujo or bool(adiantado.vet)
             # No benchmark a curadoria é o gabarito: não entra (ver run()).
             achadas, palpites = rep.repescar(
                 episode_id, set() if benchmark else bloqueios(self.db, episode_id)
@@ -1994,9 +2217,27 @@ class Pipeline:
 
         # Depois da curadoria: o que a pessoa marcou entra no banco de rostos
         # da repescagem, e o que ela tirou não volta.
+        #
+        # A busca por cena (CLIP, na GPU) indexa ao mesmo tempo que a
+        # repescagem (CCIP, na CPU): uma não usa nada da outra, e em fila eram
+        # mais ~12 s parados no 99%. A análise normal já a começou lá atrás
+        # (`_indice_cedo`); os outros modos começam aqui.
+        cedo = getattr(self, "_indice_cedo", None)
+        self._indice_cedo = None
+        indice = cedo[1] if cedo and cedo[0] == Path(episode_root) else None
+        if indice is None and not benchmark:
+            import threading
+
+            indice = threading.Thread(
+                target=self._indexar_cenas, args=(lambda *_a, **_k: None, episode_root, cut_results),
+                name="indice", daemon=True,
+            )
+            indice.start()
         self._repescar(cb, episode_id, benchmark)
-        if not benchmark:
-            self._indexar_cenas(cb, episode_root, cut_results)
+        if indice is not None:
+            if indice.is_alive():
+                cb("organize", -1.0, "Preparando a busca por cena...")
+            indice.join()
 
         cb("organize", -1.0,
            "Lendo o resultado (sem mexer nas pastas)" if benchmark
@@ -3334,23 +3575,34 @@ class Pipeline:
         return feats, hits, len(kfs)
 
     def _previa_das_features(self, kfs_por_cena: list[list[Path]], kf_cache: FeatureCache,
-                             get_engine, get_face_det, parar) -> int:
+                             get_engine, get_face_det, parar,
+                             adiantado: _CcipAdiantado | None = None) -> int:
         """as features de TODAS as cenas, cena por cena (o mesmo lote
         do _features_do_shot), rodando ENQUANTO o NVENC ainda corta os clipes:
         o reconhecimento usa a GPU de calculo e o corte, o codificador -- um
         nao espera o outro. As imagens chegam antes por uma fila de leitura.
+        Com `adiantado`, os rostos de cada cena ja vao pra fila do CCIP (CPU).
         Devolve quantas cenas fez (parar.is_set() interrompe)."""
         from concurrent.futures import ThreadPoolExecutor
 
         feitas = 0
-        with ThreadPoolExecutor(max_workers=4) as leitores:
-            futuros = [leitores.submit(lambda ks=ks: {p: cv2.imread(str(p)) for p in ks}) for ks in kfs_por_cena]
-            for ks, fut in zip(kfs_por_cena, futuros):
-                if parar.is_set():
-                    break
-                imagens = fut.result()
-                self._features_do_shot(ks, kf_cache, get_engine, get_face_det, lambda p, im=imagens: im.get(p))
-                feitas += 1
+        try:
+            with ThreadPoolExecutor(max_workers=4) as leitores:
+                futuros = [leitores.submit(lambda ks=ks: {p: cv2.imread(str(p)) for p in ks}) for ks in kfs_por_cena]
+                for ks, fut in zip(kfs_por_cena, futuros):
+                    if parar.is_set():
+                        break
+                    imagens = fut.result()
+                    self._features_do_shot(ks, kf_cache, get_engine, get_face_det, lambda p, im=imagens: im.get(p))
+                    if adiantado is not None:
+                        try:
+                            adiantado.cena(ks, kf_cache, imagens)
+                        except Exception as e:  # noqa: BLE001 -- e so adiantamento
+                            print(f"[CCIP] adiantado (cena) falhou: {e}", flush=True)
+                    feitas += 1
+        finally:
+            if adiantado is not None:
+                adiantado.fechar()
         return feitas
 
     @staticmethod
