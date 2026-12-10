@@ -500,7 +500,9 @@ class _CcipAdiantado:
             if not crops:
                 continue
             self._vistos.add(k)
-            self._fila.put((k, crops[0]))
+            # Copia: o recorte e uma janela da imagem, e guardar a janela
+            # segurava o quadro 1080p inteiro na memoria ate a vez dele.
+            self._fila.put((k, crops[0].copy()))
             self.enfileirados += 1
         self._garantir_despachante()
 
@@ -592,6 +594,9 @@ class _Previa:
         self.thread = None
         self.cache: FeatureCache | None = None
         self.feitas = 0
+        #: Cenas com rosto procurado ate agora, e quantas sao.
+        self.andou = 0
+        self.total = 0
         #: As features ficaram prontas.
         self.features_prontas = threading.Event()
 
@@ -602,6 +607,10 @@ class _Previa:
             return
         self.cache = FeatureCache(metadata_dir / "face_cache.npz", self.feat_meta)
         ordem = [list(kfs_por_idx.get(s.idx, [])) for s in shots]
+        self.total = sum(1 for k in ordem if k)
+
+        def contar(n: int) -> None:
+            self.andou = n
 
         def rodar() -> None:
             import time as _t
@@ -610,7 +619,7 @@ class _Previa:
             try:
                 self.feitas = self.pipeline._previa_das_features(
                     [k for k in ordem if k], self.cache, self.get_engine, self.get_face_det, self.parar,
-                    adiantado=self.adiantado,
+                    adiantado=self.adiantado, ao_andar=contar,
                 )
                 print(f"[CorteCenas] previa das features: {self.feitas} cenas em "
                       f"{_t.perf_counter() - t0:.1f}s (durante o corte)", flush=True)
@@ -626,9 +635,19 @@ class _Previa:
     def parar_ja(self) -> None:
         self.parar.set()
 
-    def terminar(self) -> FeatureCache | None:
+    def terminar(self, cb: ProgressCb | None = None) -> FeatureCache | None:
+        """Espera as features, contando na tela: com o corte ja pronto a
+        espera e quase a analise inteira (85 s num episodio), e a barra
+        ficava parada no fim do corte sem dizer nada. Chamar o `cb` tambem e
+        o que deixa o Cancelar valer aqui no meio."""
         if self.thread is not None:
-            self.features_prontas.wait()
+            try:
+                while not self.features_prontas.wait(0.5):
+                    if cb is not None and self.andou:
+                        cb("cut_shots", -1.0, f"Procurando rostos: cena {self.andou} de {self.total}")
+            except BaseException:
+                self.parar_ja()
+                raise
             self.thread.join()
         return self.cache
 
@@ -771,7 +790,7 @@ class Pipeline:
             if previa:
                 previa.parar_ja()
             raise
-        kf_cache_previo = previa.terminar() if previa else None
+        kf_cache_previo = previa.terminar(cb) if previa else None
         # Só depois do corte dar certo: uma análise que morreu no meio não
         # deve deixar combinação de pasta pra trás.
         pastas.remember(info.anime, pasta_anime, cache_id)
@@ -807,7 +826,10 @@ class Pipeline:
                     flush=True,
                 )
 
-        self.db.clear_episode_shots(episode_id)
+        # As cenas de antes só saem do banco lá embaixo, coladas na gravação
+        # das novas. Aqui em cima, uma análise que parava no meio (sem foto do
+        # elenco, cancelada, queda de luz) deixava o episódio com ZERO cenas —
+        # e ele sumia da Biblioteca com os cortes inteiros no disco.
 
         # Bloqueios da curadoria manual entram JÁ na classificação (não só na
         # reaplicação final): cena que o usuário removeu não pode ser
@@ -891,6 +913,7 @@ class Pipeline:
 
         # === AI-only recognition path (alternative to CLIP) ===
         if use_ai_recognition:
+            self.db.clear_episode_shots(episode_id)
             return self._run_ai_recognition(
                 info=info,
                 cb=cb,
@@ -1072,6 +1095,9 @@ class Pipeline:
         # fora do banco (distribuição diferente contaminaria as comparações).
         shot_faces: list[ShotFaces] = []
         kf_hits = kf_total = 0
+        # Agora sim (ver o recado lá em cima): daqui pra baixo as cenas novas
+        # entram no banco uma atrás da outra.
+        self.db.clear_episode_shots(episode_id)
         for i, (shot, shot_file, kfs) in enumerate(cut_results, 1):
             cb("analyze_shots", i / max(total, 1), f"Shot {i}/{total}")
             main_kf = kfs[len(kfs) // 2] if kfs else None
@@ -3064,6 +3090,10 @@ class Pipeline:
         do episodio estar decidida (ela depende do elenco). None quando o corte
         ja esta no cache da pasta provavel (a de sempre deste nome)."""
         cfg = self.cfg
+        if not Path(info.source).is_file():
+            # Sem o original não há o que detectar: o _prepare_shots usa as
+            # cenas que já estão cortadas (storage/sem_original.py).
+            return None
         try:
             pastas = AnimeFolderStore(cfg.cache_path)
             provavel = pastas.decide(
@@ -3126,6 +3156,38 @@ class Pipeline:
         shots_dir = episode_root / "shots"
         keyframes_dir = episode_root / "keyframes"
         metadata_dir = episode_root / "metadata"
+
+        if not Path(info.source).is_file():
+            # O vídeo original saiu do disco (é o que o "Liberar espaço"
+            # faz). Reconhecer não precisa dele: os rostos estão nos quadros
+            # que o corte já guardou. Vem antes do mkdir pra não deixar pasta
+            # vazia de um episódio que não existe.
+            from .storage.sem_original import cenas_ja_cortadas
+
+            if deteccao is not None:
+                deteccao.parar.set()
+            prontas = cenas_ja_cortadas(self.db, episode_root, cfg.keyframes_per_shot)
+            if not prontas:
+                raise FileNotFoundError(
+                    "O vídeo original não está mais no lugar e este episódio "
+                    f"não tem cortes prontos pra usar: {info.source}"
+                )
+            metadata_dir.mkdir(parents=True, exist_ok=True)
+            print(
+                f"[CorteCenas] Sem o video original: usando os {len(prontas)} "
+                "cortes que ja estao na pasta",
+                flush=True,
+            )
+            cb("detect_shots", 1.0, f"{len(prontas)} cenas já cortadas")
+            if ao_ter_keyframes is not None:
+                ao_ter_keyframes(
+                    metadata_dir,
+                    [s for s, _f, _k in prontas],
+                    {s.idx: kfs for s, _f, kfs in prontas if kfs},
+                )
+            cb("cut_shots", 1.0, f"{len(prontas)} cortes prontos (sem o vídeo original)")
+            return episode_root, metadata_dir, prontas
+
         for d in (shots_dir, keyframes_dir, metadata_dir):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -3576,23 +3638,36 @@ class Pipeline:
 
     def _previa_das_features(self, kfs_por_cena: list[list[Path]], kf_cache: FeatureCache,
                              get_engine, get_face_det, parar,
-                             adiantado: _CcipAdiantado | None = None) -> int:
+                             adiantado: _CcipAdiantado | None = None,
+                             ao_andar=None) -> int:
         """as features de TODAS as cenas, cena por cena (o mesmo lote
         do _features_do_shot), rodando ENQUANTO o NVENC ainda corta os clipes:
         o reconhecimento usa a GPU de calculo e o corte, o codificador -- um
         nao espera o outro. As imagens chegam antes por uma fila de leitura.
         Com `adiantado`, os rostos de cada cena ja vao pra fila do CCIP (CPU).
         Devolve quantas cenas fez (parar.is_set() interrompe)."""
+        from collections import deque
         from concurrent.futures import ThreadPoolExecutor
+        from itertools import islice
+
+        def ler(ks: list[Path]) -> dict:
+            return {p: cv2.imread(str(p)) for p in ks}
 
         feitas = 0
         try:
             with ThreadPoolExecutor(max_workers=4) as leitores:
-                futuros = [leitores.submit(lambda ks=ks: {p: cv2.imread(str(p)) for p in ks}) for ks in kfs_por_cena]
-                for ks, fut in zip(kfs_por_cena, futuros):
+                # So ALGUMAS cenas adiantadas. Pedir a leitura de todas de
+                # uma vez punha o episodio inteiro na memoria (1.000 quadros
+                # de 1080p = 6 GB; o filme de 1.770 cenas passava de 30).
+                resto = iter(kfs_por_cena)
+                fila = deque((ks, leitores.submit(ler, ks)) for ks in islice(resto, 24))
+                while fila:
+                    ks, fut = fila.popleft()
                     if parar.is_set():
                         break
+                    fila.extend((prox, leitores.submit(ler, prox)) for prox in islice(resto, 1))
                     imagens = fut.result()
+                    del fut
                     self._features_do_shot(ks, kf_cache, get_engine, get_face_det, lambda p, im=imagens: im.get(p))
                     if adiantado is not None:
                         try:
@@ -3600,6 +3675,8 @@ class Pipeline:
                         except Exception as e:  # noqa: BLE001 -- e so adiantamento
                             print(f"[CCIP] adiantado (cena) falhou: {e}", flush=True)
                     feitas += 1
+                    if ao_andar is not None:
+                        ao_andar(feitas)
         finally:
             if adiantado is not None:
                 adiantado.fechar()

@@ -1615,8 +1615,37 @@ def _delete_episode(episode_id: int, aplicar_agora: bool) -> None:
         "bytes": bytes_,
         "folderDeleted": apagou,
         "sharedWith": len(outros),
+        # Sem o original (é o que o "Liberar espaço" faz), apagar os cortes é
+        # apagar o episódio de vez: a janela diz isso.
+        "sourceExists": bool(r["source_file"] and Path(r["source_file"]).is_file()),
         "erro": erro,
     })
+
+
+def _espaco() -> None:
+    """Quais vídeos originais já podem sair do disco. Não apaga nada."""
+    from .config import Config
+    from .storage.db import Database
+    from .storage.espaco import levantar
+
+    cfg = Config.load()
+    _emit({"type": "espaco", "itens": levantar(Database(cfg.cache_path / "index.db"))})
+
+
+def _espaco_conferir(episode_ids: list[int]) -> None:
+    """A última olhada antes de a interface apagar: abre clipe por clipe."""
+    from .config import Config
+    from .storage.db import Database
+    from .storage.espaco import conferir
+
+    cfg = Config.load()
+    sim, nao = conferir(
+        Database(cfg.cache_path / "index.db"), episode_ids,
+        ao_andar=lambda n, total: _emit(
+            {"type": "espaco-progresso", "feitos": n, "total": total}
+        ),
+    )
+    _emit({"type": "espaco-conferido", "sim": sim, "nao": nao})
 
 
 def _set_season(episode_ids: list[int], season: int, aplicar_agora: bool) -> None:
@@ -2253,6 +2282,13 @@ def main(argv: list[str] | None = None) -> int:
                 args[3],
                 aplicar_agora=(len(args) > 4 and args[4] == "apply"),
             )
+            return 0
+        if mode == "espaco":
+            _espaco()
+            return 0
+        if mode == "espaco-conferir":
+            # espaco-conferir <id,id,...>
+            _espaco_conferir([int(x) for x in args[1].split(",") if x.strip()])
             return 0
         if mode == "to-broll":
             # to-broll <id,id,...> [apply] [titulos.json]
