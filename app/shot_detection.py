@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from scenedetect import AdaptiveDetector, SceneManager, open_video
+from scenedetect import AdaptiveDetector, SceneManager, VideoOpenFailure, open_video
 
 from .corte_v2 import quadros, refinar_cortes
 from .corte_v3 import refinar_v3, sinais_v3
@@ -77,6 +77,16 @@ class ShotBounds:
         return self.end - self.start
 
 
+def _abrir(video_path):
+    """O vídeo aberto, ou um erro que a pessoa entende."""
+    try:
+        return open_video(str(video_path))
+    except VideoOpenFailure as e:
+        raise RuntimeError(
+            f"Não consegui abrir o vídeo {Path(video_path).name}: o arquivo está quebrado, incompleto ou não é um vídeo."
+        ) from e
+
+
 def detect_shots(
     video_path: str | Path,
     min_content_val: float = 15.0,
@@ -112,7 +122,7 @@ def detect_shots(
         versao = VERSAO_DO_CORTE
     v2 = versao >= 2
     nivel = 3 if versao >= 3 else (2 if v2 else 0)
-    video = open_video(str(video_path))
+    video = _abrir(video_path)
     fps = float(video.frame_rate)
     minimo = quadros(15, fps) if v2 else 15
     # A mesma detecção em PEDAÇOS paralelos (_cenas_em_paralelo, do motor do

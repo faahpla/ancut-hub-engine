@@ -60,19 +60,25 @@ def build_prototypes(
         return embs.copy()
 
     cap = 3 if n <= 8 else 4 if n <= 20 else max_prototypes
-    sims = embs @ embs.T
+    # `somas[i, j]` = soma das semelhanças entre os grupos i e j; a média é
+    # ela sobre o tanto de pares, e juntar dois grupos é somar duas linhas.
+    # Refazer as médias do zero a cada fusão dava o mesmo resultado em 30 s
+    # por episódio num elenco de 50 (Black Clover) — agora são milésimos.
+    somas = (embs @ embs.T).astype(np.float64)
+    tams = np.ones(n)
     clusters: list[list[int]] = [[i] for i in range(n)]
     while len(clusters) > 1:
-        best_pair, best_s = None, -2.0
-        for i in range(len(clusters)):
-            for j in range(i + 1, len(clusters)):
-                s = float(np.mean(sims[np.ix_(clusters[i], clusters[j])]))
-                if s > best_s:
-                    best_s, best_pair = s, (i, j)
-        if best_s >= merge_threshold or len(clusters) > cap:
-            i, j = best_pair
+        medias = somas / np.outer(tams, tams)
+        medias[np.tril_indices(len(clusters))] = -np.inf  # só o par i < j
+        i, j = divmod(int(np.argmax(medias)), len(clusters))
+        if medias[i, j] >= merge_threshold or len(clusters) > cap:
             clusters[i] = clusters[i] + clusters[j]
             del clusters[j]
+            somas[i] += somas[j]
+            somas[:, i] += somas[:, j]
+            somas = np.delete(np.delete(somas, j, 0), j, 1)
+            tams[i] += tams[j]
+            tams = np.delete(tams, j)
         else:
             break
 

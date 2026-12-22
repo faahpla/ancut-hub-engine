@@ -1170,6 +1170,11 @@ class Database:
                 (episode_id, shot_idx, character_id, action, confidence),
             )
 
+    def clear_manual_overrides(self, episode_id: int) -> None:
+        """Esquece a curadoria à mão do episódio (ele passou a ser outro vídeo)."""
+        with self.connect() as c:
+            c.execute("DELETE FROM manual_override WHERE episode_id=?", (episode_id,))
+
     def manual_overrides(self, episode_id: int) -> list[dict]:
         with self.connect() as c:
             rows = c.execute(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Callable
 import cv2
 import ffmpeg
 
+from . import clipes
 from .ffmpeg_locate import nvenc_available, run_ffmpeg_hidden
 from .shot_detection import ShotBounds
 
@@ -546,6 +548,7 @@ def cut_all_shots(
     skip_existing: bool = True,
     render_mode: str = "off",
     ao_ter_keyframes: Callable[[dict[int, list[Path]]], None] | None = None,
+    outro_video: bool = False,
 ) -> list[tuple[ShotBounds, Path, list[Path]]]:
     """Cut shots and extract keyframes, several shots at a time.
 
@@ -555,7 +558,9 @@ def cut_all_shots(
     at a time on CPU was ~86% of the whole pipeline's wall clock.
 
     If `skip_existing` is True, shots whose .mp4 is already on disk (non-empty)
-    are not re-encoded, and keyframes already present are not re-extracted.
+    are not re-encoded, and keyframes already present are not re-extracted —
+    desde que sejam DESTE corte (ver `clipes.py`). `outro_video`: a pasta foi
+    cortada de outro arquivo, nada dela serve.
     Trocar `render_mode` invalida só os clipes: os keyframes vêm do vídeo
     original e não mudam de formato junto.
 
@@ -628,6 +633,26 @@ def cut_all_shots(
     except OSError:
         pass
 
+    # Os arquivos da pasta são deste corte? Existir não basta: ver clipes.py.
+    quem = clipes.identidade(video_path)
+    registro = clipes.ler(shots_dir)
+    velhos = clipes.de_outro_corte(shots_dir, shots, quem, outro_video)
+    limpar_sobras = outro_video or (
+        not clipes.mesmo_video(registro, quem)
+        if registro is not None
+        # Sem registro e com tudo pra refazer: a pasta inteira era de outro
+        # corte, e os números que este não usa também são dele.
+        else bool(velhos) and len(velhos) == len({s.idx for s in shots})
+    )
+    if velhos and any(shots_dir.glob("*.mp4")):
+        print(
+            f"[CorteCenas] {len(velhos)} de {len(shots)} cenas tinham clipe de outro corte"
+            " - recortando",
+            flush=True,
+        )
+    clipes.gravar(shots_dir, quem, shots, velhos, registro)
+    refeitos: set[int] = set()
+
     # fps do vídeo, sondado uma vez: o corte usa meia duração de frame como
     # margem pra não deixar o primeiro frame do shot seguinte vazar pro clipe.
     probe = cv2.VideoCapture(str(video_path))
@@ -660,7 +685,7 @@ def cut_all_shots(
     }
     faltando = [
         s for s in shots
-        if refazer_kfs or not (skip_existing and all(
+        if refazer_kfs or s.idx in velhos or not (skip_existing and all(
             jpg_inteiro(p) for p in esperados[s.idx]  # pela metade nao conta
         ))
     ]
@@ -696,7 +721,7 @@ def cut_all_shots(
         prontos: dict[int, list[Path]] = {}
         for s_ in shots:
             lista = extraidos_agora.get(s_.idx) or [
-                p for p in esperados[s_.idx] if jpg_inteiro(p)
+                p for p in esperados[s_.idx] if s_.idx not in velhos and jpg_inteiro(p)
             ]
             if lista:
                 prontos[s_.idx] = sorted(lista)
@@ -722,13 +747,17 @@ def cut_all_shots(
 
         # clipe ou keyframe pela metade (o app fechou no meio do
         # corte) nao e reaproveitado: e refeito.
-        have_cut = out_file.exists() and out_file.stat().st_size > 0 and clipe_inteiro(out_file)
-        have_kfs = all(jpg_inteiro(p) for p in expected_kfs)
+        desta = shot.idx not in velhos
+        have_cut = (
+            desta and out_file.exists() and out_file.stat().st_size > 0 and clipe_inteiro(out_file)
+        )
+        have_kfs = desta and all(jpg_inteiro(p) for p in expected_kfs)
 
         if not (reuse_cuts and have_cut):
             if not _cortar_com_reserva(video_path, shot, out_file, reencode, video_fps,
                                        render_mode, hdr, enc_state, falhas):
                 return None
+            refeitos.add(shot.idx)
 
         # Os keyframes desta cena talvez ainda estejam sendo extraídos na
         # outra thread — a lista definitiva é preenchida depois do join.
@@ -762,6 +791,12 @@ def cut_all_shots(
             pool.shutdown(wait=False, cancel_futures=True)
             if kf_pool:
                 kf_pool.shutdown(wait=False, cancel_futures=True)
+            # Cancelado: o que ainda é de outro corte fica anotado. Os quadros
+            # de um clipe refeito só contam se a extração já tinha acabado.
+            if velhos:
+                kfs_prontos = kf_future is None or (kf_future.done() and not kf_future.cancelled())
+                clipes.gravar(shots_dir, quem, shots, velhos - refeitos if kfs_prontos else velhos,
+                              registro)
             raise
 
     if kf_future is not None:
@@ -780,4 +815,22 @@ def cut_all_shots(
             continue  # ffmpeg não cortou esta cena
         shot, out_file, kfs = r
         resultado.append((shot, out_file, kfs or extraidos.get(shot.idx, [])))
+    if velhos:
+        # Só está limpo o que trocou o clipe E os quadros.
+        clipes.gravar(shots_dir, quem, shots, velhos - (refeitos & set(extraidos)), registro)
+    if limpar_sobras:
+        _tirar_sobras_do_outro_video({s.idx for s in shots}, shots_dir, keyframes_dir)
     return resultado
+
+
+def _tirar_sobras_do_outro_video(ficam: set[int], shots_dir: Path, keyframes_dir: Path) -> None:
+    """A pasta foi regravada com outro vídeo: o clipe 0400 do antigo, num
+    episódio novo de 350 cenas, ficaria no Explorer como se fosse dele."""
+    for pasta, molde in ((shots_dir, r"(\d{4})\.mp4"), (keyframes_dir, r"(\d{4})_\d+\.jpg")):
+        for arq in pasta.iterdir():
+            m = re.fullmatch(molde, arq.name)
+            if m and int(m.group(1)) not in ficam:
+                try:
+                    arq.unlink()
+                except OSError:
+                    pass

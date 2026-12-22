@@ -12,6 +12,8 @@ from pathlib import Path
 # Combined season+episode patterns — strongest signal when both are present.
 _SE_PATTERNS = [
     re.compile(r"\b[Ss](\d{1,2})[Ee](\d{1,4})\b"),
+    # "S2 E04", "S02 - E04", "T2 E04", "T2E04" (T de temporada).
+    re.compile(r"\b[SsTt](\d{1,2})\s*-?\s*[Ee][Pp]?(\d{1,4})\b"),
     re.compile(r"\bSeason\s*(\d{1,2}).*?Episode\s*(\d{1,4})\b", re.IGNORECASE),
     re.compile(r"\b(\d{1,2})x(\d{1,4})\b"),
 ]
@@ -32,6 +34,9 @@ _EPISODE_PATTERNS = [
     re.compile(r"\bEpisode\s*(\d{1,4})\b", re.IGNORECASE),
     re.compile(r"\bEp\.?\s*(\d{1,4})\b", re.IGNORECASE),
     re.compile(r"\s#(\d{1,4})\b"),
+    # "Jujutsu Kaisen - E04". Dois dígitos no mínimo: "E3" é a feira de games
+    # ("Cyberpunk 2077 Official E3 Trailer").
+    re.compile(r"\b[Ee](\d{2,4})\b"),
 ]
 
 # Fansub / release tags and quality markers that should be stripped from names.
@@ -81,6 +86,10 @@ class EpisodeInfo:
     #: onde ele veio. Só valem pra `kind == "BROLL"`.
     titulo: str = ""
     origem: str = ""
+    #: Parar (EpisodeExistsError) em vez de gravar por cima de um episódio que
+    #: já existe e veio de outro vídeo. Desligado por padrão: o Dangai usa este
+    #: motor e faz a pergunta dele antes de chamar.
+    conferir_ocupado: bool = False
 
     @property
     def slug(self) -> str:
@@ -141,6 +150,8 @@ def format_mmss(seconds: float) -> str:
 
 _STRIP_ANIME = [
     re.compile(r"\s*-?\s*\b[Ss]\d{1,2}[Ee]\d{1,4}\b.*$"),
+    re.compile(r"\s*-?\s*\b[SsTt]\d{1,2}\s*-?\s*[Ee][Pp]?\d{1,4}\b.*$"),      # "T2 E04"
+    re.compile(r"\s*-?\s*\b[Ee]\d{2,4}\b.*$"),                               # "- E04"
     re.compile(r"\s*-?\s*\b\d+(?:st|nd|rd|th)\s*Season\b.*$", re.IGNORECASE),  # "4th Season ..."
     re.compile(r"\s*-?\s*\bSeason\s*\d+\b.*$", re.IGNORECASE),
     re.compile(r"\s*-?\s*\bTemporada\s*\d+\b.*$", re.IGNORECASE),
@@ -194,6 +205,65 @@ def _name_from_parents(path: Path, max_up: int = 3) -> str:
         if len(cand) >= 3 and not cand.isdigit():
             return cand
     return ""
+
+
+#: A pasta que diz a temporada: "Season 2", "S2", "Temporada 2", "T2",
+#: "2ª Temporada".
+_PASTA_DA_TEMPORADA = re.compile(
+    r"^(?:(?:season|temporada|s|t)\s*(\d{1,2})|(\d{1,2})\s*[ªa]?\s*temporada)$", re.IGNORECASE
+)
+
+
+def _temporada_da_pasta(path: Path) -> int | None:
+    m = _PASTA_DA_TEMPORADA.match(clean_title(path.parent.name))
+    return int(m.group(1) or m.group(2)) if m else None
+
+
+#: "Isekai Memories 04": o número solto no fim do nome.
+_NUMERO_NO_FIM = re.compile(r"^(.*\S)\s(\d{1,4})(?:\s*v\d+)?$", re.IGNORECASE)
+#: "04.mkv", "04 - O Título.mkv".
+_NUMERO_NO_COMECO = re.compile(r"^(\d{1,4})(?:\s*v\d+)?(?:\s+-\s+.*)?$", re.IGNORECASE)
+
+
+def _numero_solto(path: Path, limpo: str) -> tuple[str, int] | None:
+    """(nome, episódio) quando o número está solto no nome, sem "E" nem traço.
+
+    Número solto também faz parte de NOME ("Mob Psycho 100", "Dark Souls 3",
+    "86"), então só conta com prova: zero na frente ("04"), ou os vizinhos da
+    pasta numerados do mesmo jeito.
+    """
+    m = _NUMERO_NO_FIM.match(limpo)
+    if m:
+        nome, num = m.group(1).strip(" -_."), m.group(2)
+        if nome and int(num) and (num.startswith("0") or _vizinhos_numerados(path, nome, num)):
+            return nome, int(num)
+        return None
+    m = _NUMERO_NO_COMECO.match(limpo)
+    if m and int(m.group(1)) and (m.group(1).startswith("0") or limpo == m.group(1)):
+        # Sem o nome do anime no arquivo, quem diz é a pasta. Sem pasta que
+        # diga ("Downloads/86.mkv"), o número é o próprio nome.
+        nome = _name_from_parents(path)
+        if nome:
+            return nome, int(m.group(1))
+    return None
+
+
+def _vizinhos_numerados(path: Path, nome: str, num: str) -> bool:
+    """A pasta tem uma SÉRIE com este nome? ("Anime 09" ao lado de "Anime 10",
+    ou uns cinco números diferentes.) Dois ou três é franquia de filme."""
+    numeros = {num}
+    try:
+        for i, arq in enumerate(path.parent.iterdir()):
+            if i > 3000:
+                break
+            m = _NUMERO_NO_FIM.match(clean_title(arq.stem)) if arq.suffix else None
+            if m and m.group(1).strip(" -_.").lower() == nome.lower():
+                if m.group(2).startswith("0"):
+                    return True
+                numeros.add(m.group(2))
+    except OSError:
+        return False
+    return len(numeros) >= 5
 
 
 #: Abertura e encerramento no nome do arquivo. `NC` (no credits) é a marca
@@ -257,20 +327,34 @@ def parse_filename(video_path: str | Path) -> EpisodeInfo:
             break
 
     # Fall back to independent season + episode detection
+    solto: tuple[str, int] | None = None
     if not combined_hit:
+        temporada_no_nome = achou = corrida = False
         for pat in _SEASON_PATTERNS:
             m = pat.search(cleaned)
             if m:
                 season = int(m.group(1))
+                temporada_no_nome = True
                 break
         for pat in _EPISODE_PATTERNS:
             m = pat.search(cleaned)
             if m:
                 episode = int(m.group(1))
+                achou = True
+                corrida = len(m.group(1)) > 2
                 break
+        if not achou and not kind and detect_year(stem) is None:
+            solto = _numero_solto(path, cleaned)
+            if solto:
+                episode = solto[1]
+                achou = True
+        # "Season 2/Anime - 04.mkv". Três dígitos ("Naruto - 078") ou número
+        # alto é numeração corrida: o episódio 78 da série, não da temporada.
+        if achou and not temporada_no_nome and not corrida and episode <= 30:
+            season = _temporada_da_pasta(path) or season
 
     # Strip anything after the first season/episode marker to isolate anime name.
-    name = cleaned
+    name = solto[0] if solto else cleaned
     for pat in _STRIP_ANIME:
         name = pat.sub("", name)
     name = _VERSION_SUFFIX.sub("", name).strip(" -_.")

@@ -105,6 +105,12 @@ class EmbeddingEngine:
             return np.zeros((0, self._dim()), dtype=np.float32)
         return self._forward(_torch().stack(tensors))
 
+    def preparar(self, img):
+        """O preparo de UMA imagem pro modelo (só CPU): dá pra fazer em
+        várias threads e entregar tudo junto pro `embed_prontos`."""
+        pil = self._to_pil(img)
+        return None if pil is None else self.preprocess(pil)
+
     @_sem_grad
     def embed_prontos(self, tensors: list) -> np.ndarray:
         """Os vetores de tensores JA preparados (self.preprocess),

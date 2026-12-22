@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from .ai_review import (
     classify_group,
 )
 from .config import Config
+from . import clipes
 from .keyframe_extractor import cut_all_shots
 from .matching.character_matcher import (
     CharacterEntry,
@@ -55,6 +57,7 @@ from .pipeline_types import (
     DiscoveredGroup,
     DiscoveryResult,
     DiscoveryShot,
+    EpisodeExistsError,
     InsufficientRefsError,
     PipelineResult,
     ProgressCb,
@@ -197,6 +200,28 @@ def _versao_do_corte(cfg) -> int | None:
     return 1 if cfg.media_kind == "live" or getattr(cfg, "corte_de_live", False) else None
 
 
+def chave_do_corte(cfg) -> dict:
+    """Os argumentos do `detect_shots` pra esta configuração."""
+    return {
+        "min_content_val": cfg.scene_min_content,
+        "adaptive_ratio": cfg.scene_adaptive_ratio,
+        "min_seconds": cfg.min_shot_seconds,
+        "versao": _versao_do_corte(cfg),
+    }
+
+
+def _achar_cortes(fonte: Path, cfg, progresso) -> list[ShotBounds]:
+    """Os cortes do vídeo: os que a fila adiantou, ou a detecção agora."""
+    from . import adiantado
+
+    chave = chave_do_corte(cfg)
+    prontos = adiantado.pegar(cfg.cache_path, fonte, chave, progresso)
+    if prontos:
+        print(f"[CorteCenas] {len(prontos)} cortes ja adiantados pela fila", flush=True)
+        return prontos
+    return detect_shots(fonte, on_progress=progresso, **chave)
+
+
 def _corte_agrupamento(cfg) -> float:
     """O corte de similaridade que junta dois rostos no mesmo grupo.
 
@@ -306,14 +331,7 @@ class _Deteccao:
 
         def rodar() -> None:
             try:
-                d.shots = detect_shots(
-                    fonte,
-                    min_content_val=cfg.scene_min_content,
-                    adaptive_ratio=cfg.scene_adaptive_ratio,
-                    min_seconds=cfg.min_shot_seconds,
-                    on_progress=progresso,
-                    versao=_versao_do_corte(cfg),
-                )
+                d.shots = _achar_cortes(fonte, cfg, progresso)
             except BaseException as e:  # noqa: BLE001 -- quem espera decide
                 d.erro = e
             finally:
@@ -423,6 +441,10 @@ def _embed_em_paralelo(motores: list, rostos_por_pos: dict) -> dict:
         for parte in pool.map(fazer, zip(motores, grupos)):
             saida.update(parte)
     return saida
+
+
+#: Quantas cenas a prévia manda juntas pra GPU (ver `_features_do_grupo`).
+CENAS_POR_LOTE = 6
 
 
 class _CcipAdiantado:
@@ -575,6 +597,31 @@ class _CcipAdiantado:
         return self.vet.get(self.chave(kf_path, box))
 
 
+AVISO_PLACA_OCUPADA = " — está lento: outro programa pode estar usando a placa de vídeo"
+
+
+class _Ritmo:
+    """A busca de rostos parou de andar? Na placa de vídeo saem várias cenas
+    por segundo; menos de 4 em 20 s é a placa dividida com um jogo ou uma
+    renderização (uma análise de 3 minutos já levou 31 assim, sem dizer nada)."""
+
+    JANELA_S = 20.0
+    MINIMO = 4
+
+    def __init__(self, relogio=time.monotonic) -> None:
+        self._relogio = relogio
+        self._marcas: list[tuple[float, int]] = []
+
+    def parado(self, andou: int) -> bool:
+        agora = self._relogio()
+        self._marcas.append((agora, andou))
+        # A marca mais velha fica sendo a última com 20 s ou mais.
+        while len(self._marcas) > 1 and agora - self._marcas[1][0] >= self.JANELA_S:
+            self._marcas.pop(0)
+        quando, quanto = self._marcas[0]
+        return agora - quando >= self.JANELA_S and andou - quanto < self.MINIMO
+
+
 class _Previa:
     """A previa das features do reconhecimento enquanto o NVENC corta: comeca
     quando os keyframes ficam prontos (cut_all_shots chama `comecar`), numa
@@ -635,16 +682,26 @@ class _Previa:
     def parar_ja(self) -> None:
         self.parar.set()
 
+    def _na_placa(self) -> bool:
+        """No processador a busca é lenta mesmo: ninguém está atrapalhando."""
+        try:
+            return str(getattr(self.get_engine(), "device", "")).startswith("cuda")
+        except Exception:  # noqa: BLE001 -- é só um aviso
+            return False
+
     def terminar(self, cb: ProgressCb | None = None) -> FeatureCache | None:
         """Espera as features, contando na tela: com o corte ja pronto a
         espera e quase a analise inteira (85 s num episodio), e a barra
         ficava parada no fim do corte sem dizer nada. Chamar o `cb` tambem e
         o que deixa o Cancelar valer aqui no meio."""
         if self.thread is not None:
+            ritmo = _Ritmo()
             try:
                 while not self.features_prontas.wait(0.5):
                     if cb is not None and self.andou:
-                        cb("cut_shots", -1.0, f"Procurando rostos: cena {self.andou} de {self.total}")
+                        aviso = AVISO_PLACA_OCUPADA if self._na_placa() and ritmo.parado(self.andou) else ""
+                        cb("cut_shots", -1.0,
+                           f"Procurando rostos: cena {self.andou} de {self.total}{aviso}")
             except BaseException:
                 self.parar_ja()
                 raise
@@ -657,6 +714,11 @@ class Pipeline:
         self.cfg = config
         self.cfg.ensure_dirs()
         self.db = Database(self.cfg.cache_path / "index.db")
+        #: A pasta do episódio veio de outro vídeo (decidido no _prepare_shots).
+        self._outro_video = False
+        #: Os números das cenas já não são os de antes: outro vídeo, ou os
+        #: cortes foram refeitos por um detector novo.
+        self._cenas_mudaram = False
 
     def run(
         self,
@@ -817,7 +879,11 @@ class Pipeline:
         # ANTES de limpar — elas voltam por cima do resultado novo no final
         # (a análise nova ganha nos empates; bloqueios manuais ganham de tudo).
         merge_snapshot: list[dict] = []
-        if merge_previous and not benchmark:
+        if self._cenas_mudaram:
+            # As marcas à mão são guardadas pelo NÚMERO da cena, e o número
+            # agora é de outra cena: valeriam pra gente errada.
+            self.db.clear_manual_overrides(episode_id)
+        if merge_previous and not benchmark and not self._cenas_mudaram:
             merge_snapshot = self.db.assignments_snapshot(episode_id)
             if merge_snapshot:
                 print(
@@ -2413,6 +2479,7 @@ class Pipeline:
         # Filme ou série largado no "Só cortar" com o modo em Anime: o corte de
         # anime piora em gente de verdade (ver _versao_do_corte). Só pergunta
         # pra título que o app não conhece como anime.
+        self._recusar_ocupado(info, cfg.output_path / (pasta_anime or sanitize(info.anime)) / info.slug)
         if cfg.media_kind != "live" and not cache_id and self._parece_live_action(info, pasta_anime, cb):
             cfg.corte_de_live = True
         episode_root, metadata_dir, cut_results = self._prepare_shots(
@@ -2429,6 +2496,8 @@ class Pipeline:
         if info.kind == "BROLL":
             # Nome e link do vídeo (ver storage/broll.py).
             self.db.set_episode_broll(episode_id, info.titulo, info.origem)
+        if self._cenas_mudaram:
+            self.db.clear_manual_overrides(episode_id)
         self.db.clear_episode_shots(episode_id)
 
         cb("organize", -1.0, "Gravando as cenas...")
@@ -2673,6 +2742,8 @@ class Pipeline:
         if info.kind == "BROLL":
             # Nome e link do vídeo (ver storage/broll.py).
             self.db.set_episode_broll(episode_id, info.titulo, info.origem)
+        if self._cenas_mudaram:
+            self.db.clear_manual_overrides(episode_id)
         self.db.clear_episode_shots(episode_id)
 
         observations: list[FaceObservation] = []
@@ -3104,6 +3175,9 @@ class Pipeline:
             bounds = cfg.output_path / (provavel or sanitize(info.anime)) / info.slug / "metadata" / "shot_bounds.json"
             if self._bounds_do_cache(bounds, info) is not None:
                 return None
+            self._recusar_ocupado(info, bounds.parent.parent)
+        except EpisodeExistsError:
+            raise
         except Exception:  # noqa: BLE001 -- so um atalho
             pass
         return _Deteccao.comecar(info.source, cfg)
@@ -3123,7 +3197,7 @@ class Pipeline:
             data = json.loads(bounds_cache.read_text(encoding="utf-8"))
             if (
                 isinstance(data, dict)
-                and data.get("source") == str(info.source)
+                and self._mesmo_video(data, info)
                 and data.get("detector") in DETECTORES_ACEITOS
                 and abs(float(data.get("min_seconds", -1)) - cfg.min_shot_seconds) < 1e-6
             ):
@@ -3134,6 +3208,52 @@ class Pipeline:
         except (json.JSONDecodeError, ValueError, KeyError, OSError) as e:
             print(f"[CorteCenas] Shot bounds cache inválido, recomputando: {e}")
         return None
+
+    @staticmethod
+    def _mesmo_video(data: dict, info: EpisodeInfo) -> bool:
+        """O `shot_bounds.json` é deste vídeo?
+
+        O caminho igual basta (se o tamanho, quando anotado, também bate). E o
+        arquivo só MUDADO de pasta continua sendo ele: antes disto, arrumar
+        os downloads em "Season 1" refazia os cortes, as cenas trocavam de
+        número e os clipes velhos ficavam no lugar.
+        """
+        fonte = str(data.get("source") or "")
+        if not fonte:
+            return False
+        try:
+            tam = Path(info.source).stat().st_size
+        except OSError:
+            tam = 0
+        antes = int(data.get("size") or 0)
+        if tam and antes and tam != antes:
+            return False
+        if fonte == str(info.source):
+            return True
+        return Path(fonte).name.lower() == Path(info.source).name.lower() and not Path(fonte).exists()
+
+    def _video_da_pasta(self, episode_root: Path) -> dict:
+        """O `shot_bounds.json` da pasta, sem julgar. {} = pasta nova."""
+        try:
+            d = json.loads((episode_root / "metadata" / "shot_bounds.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    def _recusar_ocupado(self, info: EpisodeInfo, episode_root: Path) -> None:
+        """Levanta EpisodeExistsError se esta pasta já é de outro vídeo e quem
+        pediu quer ser avisado. Barato: dá pra chamar antes de carregar modelo."""
+        if not info.conferir_ocupado or not (episode_root / "metadata" / "shots.json").is_file():
+            return
+        antigo = self._video_da_pasta(episode_root)
+        if not antigo.get("source") or self._mesmo_video(antigo, info):
+            return
+        atual = Path(str(antigo["source"])).name
+        raise EpisodeExistsError(
+            f"Já existe um {info.slug} em \"{episode_root.parent.name}\", cortado de outro "
+            f"vídeo ({atual}). Confira o número do episódio.",
+            atual,
+        )
 
     def _prepare_shots(
         self, info: EpisodeInfo, cb: ProgressCb, pasta_anime: str = "",
@@ -3188,6 +3308,19 @@ class Pipeline:
             cb("cut_shots", 1.0, f"{len(prontas)} cortes prontos (sem o vídeo original)")
             return episode_root, metadata_dir, prontas
 
+        # De que vídeo é o que já está na pasta? Outro vídeo = nada dela serve
+        # (nem clipe, nem quadro, nem marca feita à mão).
+        antigo = self._video_da_pasta(episode_root)
+        self._outro_video = bool(antigo.get("source")) and not self._mesmo_video(antigo, info)
+        self._cenas_mudaram = self._outro_video
+        if self._outro_video:
+            try:
+                self._recusar_ocupado(info, episode_root)
+            except EpisodeExistsError:
+                if deteccao is not None:
+                    deteccao.parar.set()
+                raise
+
         for d in (shots_dir, keyframes_dir, metadata_dir):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -3204,20 +3337,17 @@ class Pipeline:
             # consultado); sem ela, ou se ela falhou, a de sempre aqui.
             shots = deteccao.esperar(cb) if deteccao is not None else None
             if shots is None:
-                shots = detect_shots(
-                    info.source,
-                    min_content_val=cfg.scene_min_content,
-                    adaptive_ratio=cfg.scene_adaptive_ratio,
-                    min_seconds=cfg.min_shot_seconds,
-                    on_progress=lambda f: cb(
+                shots = _achar_cortes(
+                    info.source, cfg,
+                    lambda f: cb(
                         "detect_shots", f, f"Analisando mudanças de cena... {int(f * 100)}%"
                     ),
-                    versao=_versao_do_corte(cfg),
                 )
             bounds_cache.write_text(
                 json.dumps(
                     {
                         "source": str(info.source),
+                        "size": clipes.identidade(info.source)["tamanho"],
                         # O que saiu DE VERDADE: o v3 que falha cai pro v2.
                         "detector": getattr(shots, "detector", DETECTOR_ID),
                         "min_seconds": cfg.min_shot_seconds,
@@ -3230,6 +3360,10 @@ class Pipeline:
                 encoding="utf-8",
             )
             cb("detect_shots", 1.0, f"{len(shots)} shots detectados")
+            if antigo.get("shots") and [
+                (s.get("start"), s.get("end")) for s in antigo["shots"]
+            ] != [(s.start, s.end) for s in shots]:
+                self._cenas_mudaram = True
 
         # Cenas juntadas à mão continuam juntas (storage/juncoes.py): vem
         # antes dos filtros abaixo, que só decidem quais cenas são cortadas.
@@ -3287,6 +3421,14 @@ class Pipeline:
             suffix = f" ({skipped} já em cache)" if skipped else ""
             cb("cut_shots", done / max(total, 1), f"{done}/{total} shots{suffix}")
 
+        # A pasta deste mesmo vídeo com os clipes de outro corte (o que o
+        # "Conferir acervo" manda refazer): as marcas eram dos clipes velhos.
+        if not self._cenas_mudaram:
+            tem = sum((shots_dir / f"{s.idx:04d}.mp4").is_file() for s in shots)
+            fora = clipes.de_outro_corte(shots_dir, shots, clipes.identidade(info.source))
+            if tem and clipes.pasta_trocada(len(fora), tem):
+                self._cenas_mudaram = True
+
         cut_results = cut_all_shots(
             info.source,
             shots,
@@ -3296,6 +3438,7 @@ class Pipeline:
             reencode=cfg.reencode_shots,
             on_progress=cut_cb,
             render_mode=cfg.render_export_mode,
+            outro_video=self._outro_video,
             # Os keyframes prontos (antes dos clipes) liberam a prévia das
             # features do reconhecimento.
             ao_ter_keyframes=(
@@ -3636,6 +3779,52 @@ class Pipeline:
                         self._store_kf(kf_cache, feats, p, kept, e)
         return feats, hits, len(kfs)
 
+    def _features_do_grupo(self, grupo, kf_cache: FeatureCache, get_engine, get_face_det, leitores) -> None:
+        """As features que faltam de VÁRIAS cenas (`grupo` = [(quadros, imagens)]).
+
+        O YOLO continua cena por cena, no lote de sempre (o lote muda a caixa
+        em 1 pixel, e a caixa é o recorte). O CLIP não liga pro lote: os
+        rostos de todas vão juntos, e o preparo de cada um (CPU) em paralelo.
+        """
+        rostos: list[np.ndarray] = []
+        spans: list[tuple[Path, list, int]] = []
+        for ks, imagens in grupo:
+            bons = []
+            for p in ks:
+                boxes, embs = kf_cache.get(p, "boxes"), kf_cache.get(p, "embs")
+                if boxes is not None and (len(boxes) == 0 or embs is not None):
+                    continue
+                if imagens.get(p) is not None:
+                    bons.append(p)
+            if not bons:
+                continue
+            for p, (crops, kept) in zip(bons, get_face_det().crop_faces_batch(
+                [imagens[p] for p in bons], pad=self.cfg.face_crop_padding
+            )):
+                spans.append((p, kept, len(crops)))
+                rostos.extend(crops)
+        if not spans:
+            return
+        if rostos:
+            engine = get_engine()
+            preparar = getattr(engine, "preparar", None)
+            if preparar is None:  # o ArcFace de filme não tem preparo à parte
+                embs = engine.embed_images(rostos)
+            else:
+                prontos = list(leitores.map(preparar, rostos))
+                partes = [engine.embed_prontos(prontos[i:i + 32]) for i in range(0, len(prontos), 32)] if all(
+                    t is not None for t in prontos) else [engine.embed_images(rostos)]
+                embs = np.concatenate(partes, axis=0)
+            if len(embs) != len(rostos):
+                # Pareamento quebrou (raro): deixa pro caminho cena a cena.
+                return
+        else:
+            embs = np.zeros((0, 1), dtype=np.float32)
+        off = 0
+        for p, kept, n in spans:
+            self._store_kf(kf_cache, {}, p, kept, embs[off:off + n])
+            off += n
+
     def _previa_das_features(self, kfs_por_cena: list[list[Path]], kf_cache: FeatureCache,
                              get_engine, get_face_det, parar,
                              adiantado: _CcipAdiantado | None = None,
@@ -3662,19 +3851,24 @@ class Pipeline:
                 resto = iter(kfs_por_cena)
                 fila = deque((ks, leitores.submit(ler, ks)) for ks in islice(resto, 24))
                 while fila:
-                    ks, fut = fila.popleft()
+                    # De CENAS_POR_LOTE em CENAS_POR_LOTE: a GPU rende bem mais
+                    # com 20 rostos de uma vez do que com os 5 de uma cena.
+                    grupo: list[tuple[list[Path], dict]] = []
+                    while fila and len(grupo) < CENAS_POR_LOTE:
+                        ks, fut = fila.popleft()
+                        fila.extend((prox, leitores.submit(ler, prox)) for prox in islice(resto, 1))
+                        grupo.append((ks, fut.result()))
+                        del fut
                     if parar.is_set():
                         break
-                    fila.extend((prox, leitores.submit(ler, prox)) for prox in islice(resto, 1))
-                    imagens = fut.result()
-                    del fut
-                    self._features_do_shot(ks, kf_cache, get_engine, get_face_det, lambda p, im=imagens: im.get(p))
-                    if adiantado is not None:
-                        try:
-                            adiantado.cena(ks, kf_cache, imagens)
-                        except Exception as e:  # noqa: BLE001 -- e so adiantamento
-                            print(f"[CCIP] adiantado (cena) falhou: {e}", flush=True)
-                    feitas += 1
+                    self._features_do_grupo(grupo, kf_cache, get_engine, get_face_det, leitores)
+                    for ks, imagens in grupo:
+                        if adiantado is not None:
+                            try:
+                                adiantado.cena(ks, kf_cache, imagens)
+                            except Exception as e:  # noqa: BLE001 -- e so adiantamento
+                                print(f"[CCIP] adiantado (cena) falhou: {e}", flush=True)
+                        feitas += 1
                     if ao_andar is not None:
                         ao_andar(feitas)
         finally:

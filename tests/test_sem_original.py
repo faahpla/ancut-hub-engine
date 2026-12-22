@@ -154,12 +154,73 @@ class PreviaTest(Base):
 
         p = Pipeline.__new__(Pipeline)
         vistas: list[int] = []
-        p._features_do_shot = lambda ks, *_a: vistas.append(int(ks[0].stem)) or ({}, 0, 0)
+        p._features_do_grupo = lambda grupo, *_a: vistas.extend(int(ks[0].stem) for ks, _im in grupo)
         cenas = [[Path(f"{i}.jpg")] for i in range(100)]
         contou: list[int] = []
         with mock.patch("app.pipeline.cv2.imread", return_value=None):
             n = p._previa_das_features(cenas, None, None, None, threading.Event(), ao_andar=contou.append)
-        self.assertEqual((n, vistas, contou), (100, list(range(100)), list(range(1, 101))))
+        self.assertEqual((n, vistas), (100, list(range(100))))
+        self.assertEqual(contou, [*range(6, 100, 6), 100])
+
+    def test_em_lote_da_o_mesmo_que_cena_a_cena(self) -> None:
+        import threading
+
+        import cv2
+        import numpy as np
+
+        from app.matching.feature_cache import FeatureCache
+
+        rng = np.random.default_rng(5)
+        cenas = []
+        for i in range(15):
+            quadros = []
+            for k in range(3):
+                q = self.t / f"{i:04d}_{k}.jpg"
+                cv2.imwrite(str(q), rng.integers(0, 255, (60, 80, 3), np.uint8))
+                quadros.append(q)
+            cenas.append(quadros)
+
+        class Rostos:
+            """Cada quadro tem de 0 a 3 rostos, decididos pelos pixels."""
+
+            def crop_faces_batch(self, ims, pad=0.0):
+                saida = []
+                for im in ims:
+                    caixas = [(5 * j, 3 * j, 20 + j, 24) for j in range(int(im[0, 0, 0]) % 4)]
+                    saida.append(([im[y:y + h, x:x + w] for x, y, w, h in caixas], caixas))
+                return saida
+
+        class Motor:
+            lotes: list[int] = []
+
+            def preparar(self, im):
+                return im.astype(np.float32).mean((0, 1))
+
+            def embed_prontos(self, ts):
+                self.lotes.append(len(ts))
+                return np.stack(ts)
+
+            def embed_images(self, ims):
+                return np.stack([self.preparar(i) for i in ims])
+
+        p = Pipeline(self.cfg)
+        meta = {"version": 1}
+        a, b = FeatureCache(self.t / "a.npz", meta), FeatureCache(self.t / "b.npz", meta)
+        motor = Motor()
+        for ks in cenas:
+            p._features_do_shot(ks, a, lambda: motor, Rostos, lambda q: cv2.imread(str(q)))
+        motor.lotes.clear()
+        p._previa_das_features(cenas, b, lambda: motor, Rostos, threading.Event())
+        self.assertLess(len(motor.lotes), len(cenas), "tem que juntar cenas")
+        rostos = 0
+        for q in (q for ks in cenas for q in ks):
+            np.testing.assert_array_equal(a.get(q, "boxes"), b.get(q, "boxes"))
+            ea, eb = a.get(q, "embs"), b.get(q, "embs")
+            self.assertEqual(ea is None, eb is None)
+            if ea is not None:
+                np.testing.assert_array_equal(ea, eb)
+                rostos += len(ea)
+        self.assertGreater(rostos, 20)
 
 
 if __name__ == "__main__":

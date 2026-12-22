@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 import platform
+import re
 import sys
+import time
 from pathlib import Path
 
 _LOG_FILE = "app.log"
@@ -27,8 +30,6 @@ logging.raiseExceptions = False
 def log_dir() -> Path:
     # Same location run.py uses for crash.log, so users find everything
     # in one folder. ANCUT_DADOS (os testes do Dangai): os logs vao junto.
-    import os
-
     dados = os.environ.get("ANCUT_DADOS", "").strip()
     if dados:
         base = Path(dados) / "logs"
@@ -47,6 +48,50 @@ def get_logger() -> logging.Logger:
     return logging.getLogger("cortecenas")
 
 
+#: Quanto do passado fica guardado: 6 arquivos de 5 MB. Com o andamento
+#: resumido (`_resumo`) isso dá semanas de uso — antes eram 2 dias, e o erro
+#: que a pessoa conta "da semana passada" já tinha sumido.
+_TAMANHO, _VELHOS = 5_000_000, 5
+#: Linha maior que isto é uma lista inteira de cenas indo pra tela.
+_LINHA_MAX = 2000
+#: De quanto em quanto o andamento repetido aparece mesmo assim (mostra onde
+#: a análise ficou parada).
+_RITMO_S = 30.0
+_NUMEROS = re.compile(r"[\d.]+")
+
+
+class _Arquivo(logging.handlers.RotatingFileHandler):
+    """O rodízio de sempre, mas que aguenta dois motores abertos ao mesmo
+    tempo: o Windows não deixa renomear um arquivo que o outro está usando,
+    e o padrão do Python empurrava os antigos pra fora a cada tentativa."""
+
+    _nao_antes = 0.0
+
+    def shouldRollover(self, record) -> bool:  # noqa: N802 -- nome do Python
+        return time.monotonic() >= self._nao_antes and bool(super().shouldRollover(record))
+
+    def doRollover(self) -> None:  # noqa: N802
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        base = Path(self.baseFilename)
+        saindo = base.with_name(base.name + ".saindo")
+        try:
+            os.replace(base, saindo)
+        except OSError:
+            self._nao_antes = time.monotonic() + 60
+        else:
+            try:
+                for i in range(self.backupCount - 1, 0, -1):
+                    velho = base.with_name(f"{base.name}.{i}")
+                    if velho.exists():
+                        os.replace(velho, base.with_name(f"{base.name}.{i + 1}"))
+                os.replace(saindo, base.with_name(base.name + ".1"))
+            except OSError:
+                pass
+        self.stream = self._open()
+
+
 class _Tee:
     """File-like that forwards writes to the original stream (which is None
     in the frozen console=False build) and mirrors complete lines into the
@@ -58,6 +103,7 @@ class _Tee:
         self._logger = logger
         self._level = level
         self._buf = ""
+        self._andamento = ("", 0.0)
 
     def write(self, text) -> int:
         if not isinstance(text, str):
@@ -71,9 +117,25 @@ class _Tee:
         lines = self._buf.replace("\r", "\n").split("\n")
         self._buf = lines.pop()  # last piece has no terminator yet
         for line in lines:
-            if line.strip():
-                self._logger.log(self._level, line.rstrip())
+            line = self._resumo(line.rstrip())
+            if line:
+                self._logger.log(self._level, line)
         return len(text)
+
+    def _resumo(self, linha: str) -> str:
+        """O que desta linha vale guardar. O andamento ("cena 12 de 300") era
+        79% do log: fica a primeira de cada passo e uma a cada 30 s."""
+        if linha.startswith('{"type": "stage"'):
+            # O tempo vai em toda linha: sem os números, o que sobra é o passo.
+            passo = _NUMEROS.sub("", linha)
+            antes, quando = self._andamento
+            agora = time.monotonic()
+            if passo == antes and agora - quando < _RITMO_S:
+                return ""
+            self._andamento = (passo, agora)
+        if len(linha) > _LINHA_MAX:
+            return f"{linha[:_LINHA_MAX]}... (+{len(linha) - _LINHA_MAX} letras)"
+        return linha
 
     def flush(self) -> None:
         if self._original is not None:
@@ -105,8 +167,8 @@ def setup() -> Path | None:
         logger = get_logger()
         logger.setLevel(logging.DEBUG)
         logger.propagate = False
-        handler = logging.handlers.RotatingFileHandler(
-            folder / _LOG_FILE, maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+        handler = _Arquivo(
+            folder / _LOG_FILE, maxBytes=_TAMANHO, backupCount=_VELHOS, encoding="utf-8"
         )
         handler.setFormatter(
             logging.Formatter("%(asctime)s %(levelname).1s %(message)s", "%d/%m %H:%M:%S")

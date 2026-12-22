@@ -14,10 +14,12 @@ import unittest
 from pathlib import Path
 
 from app.storage.db import Database
-from app.storage.espaco import FALTA_CORTE, PRESO, PRONTO, SO_CORTADO, conferir, levantar
+from app.storage.espaco import FALTA_CORTE, PRESO, PRONTO, SO_CORTADO, TROCADO, conferir, levantar
 
-#: Um MP4 "inteiro" de mentira: uma caixa ftyp e uma moov, cobrindo o arquivo.
-INTEIRO = (8).to_bytes(4, "big") + b"ftyp" + (8).to_bytes(4, "big") + b"moov"
+from tests.mp4_de_mentira import clipe as mp4
+
+#: Um MP4 de mentira com a duração que o histórico diz (1 s por cena).
+INTEIRO = mp4(1.0)
 #: Pela metade: o mdat promete mais bytes do que há.
 METADE = (8).to_bytes(4, "big") + b"ftyp" + (999).to_bytes(4, "big") + b"mdat"
 
@@ -68,6 +70,11 @@ class EspacoTest(unittest.TestCase):
         eid, raiz = self._ep(1)
         (raiz / "shots" / "0002.mp4").unlink()
         self.assertEqual(self._estados(), {eid: FALTA_CORTE})
+
+    def test_clipes_de_outro_corte_nao_sai(self) -> None:
+        eid, _ = self._ep(1, clipe=mp4(4.0))
+        sim, nao = conferir(self.db, [eid])
+        self.assertEqual((sim, [r["estado"] for r in nao]), ([], [TROCADO]))
 
     def test_corte_vazio_nao_sai(self) -> None:
         eid, raiz = self._ep(1)

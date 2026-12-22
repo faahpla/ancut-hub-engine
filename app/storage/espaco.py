@@ -7,7 +7,8 @@ interface, depois de a pessoa confirmar.
 
 As travas, porque apagar o original não tem volta pelo app:
 
-- todo clipe que o histórico conhece tem que estar no disco, inteiro;
+- todo clipe que o histórico conhece tem que estar no disco, inteiro, e ser
+  mesmo daquela cena;
 - episódio sem NENHUM personagem marcado não entra (falta analisar);
 - o vídeo não pode morar dentro da pasta de cortes de um episódio;
 - se o mesmo vídeo serve a dois registros, os dois têm que estar prontos.
@@ -23,6 +24,9 @@ PRONTO = "pronto"
 SO_CORTADO = "so-cortado"
 #: falta clipe no disco: o original é a única cópia do que sumiu.
 FALTA_CORTE = "falta-corte"
+#: os clipes da pasta são de outro corte (ver clipes.py): o original é o único
+#: jeito de consertar.
+TROCADO = "trocado"
 #: mora junto dos cortes, ou serve a outro episódio que ainda não terminou.
 PRESO = "preso"
 
@@ -153,7 +157,13 @@ def conferir(db, ids: list[int], ao_andar=None) -> tuple[list[dict], list[dict]]
     """
     from concurrent.futures import ThreadPoolExecutor
 
+    from .. import clipes as conf
     from ..keyframe_extractor import clipe_inteiro
+
+    def olhar(c: tuple[Path, float]) -> str:
+        if not clipe_inteiro(c[0]):
+            return FALTA_CORTE
+        return PRONTO if conf.bate(*c) else TROCADO
 
     querem = {int(i) for i in ids}
     todos = levantar(db)
@@ -162,13 +172,17 @@ def conferir(db, ids: list[int], ao_andar=None) -> tuple[list[dict], list[dict]]
         for n, r in enumerate(pedidos, 1):
             if r["estado"] == PRONTO:
                 raiz = Path(r["episodeRoot"])
-                clipes = [raiz / s["file"] for s in db.shots_for_episode(r["episodeId"])]
-                if not all(pool.map(clipe_inteiro, clipes)):
+                clipes = [(raiz / s["file"], s["end"] - s["start"])
+                          for s in db.shots_for_episode(r["episodeId"])]
+                vistos = list(pool.map(olhar, clipes))
+                if FALTA_CORTE in vistos:
                     r["estado"] = FALTA_CORTE
+                elif conf.pasta_trocada(vistos.count(TROCADO), len(vistos)):
+                    r["estado"] = TROCADO
             if ao_andar is not None:
                 ao_andar(n, len(pedidos))
     # Um clipe estragado segura o vídeo inteiro, mesmo pro outro registro.
-    segura = {_chave(r["source"]) for r in todos if r["estado"] == FALTA_CORTE}
+    segura = {_chave(r["source"]) for r in todos if r["estado"] in (FALTA_CORTE, TROCADO)}
     for r in pedidos:
         if r["estado"] == PRONTO and _chave(r["source"]) in segura:
             r["estado"] = PRESO

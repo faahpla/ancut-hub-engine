@@ -25,6 +25,18 @@ class AnimeNotFoundError(RuntimeError):
     há banco local descoberto. A UI oferece o Modo Descoberta como saída."""
 
 
+class EpisodeExistsError(RuntimeError):
+    """A pasta deste episódio já tem cortes, feitos de OUTRO vídeo.
+
+    Gravar por cima sem perguntar já custou um episódio (três arquivos lidos
+    como S01E01, 12/2026). Só é levantado pra quem pediu a conferência
+    (`EpisodeInfo.conferir_ocupado`)."""
+
+    def __init__(self, mensagem: str, atual: str = "") -> None:
+        super().__init__(mensagem)
+        self.atual = atual
+
+
 @dataclass
 class DiscoveredGroup:
     """Um 'personagem sem nome' encontrado pelo clustering de rostos."""

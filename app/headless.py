@@ -1648,6 +1648,43 @@ def _espaco_conferir(episode_ids: list[int]) -> None:
     _emit({"type": "espaco-conferido", "sim": sim, "nao": nao})
 
 
+def _acervo_conferir() -> None:
+    from .config import Config
+    from .storage.acervo import conferir
+    from .storage.db import Database
+
+    ultimo = [-1]
+
+    def andou(feitos: int, total: int) -> None:
+        pct = feitos * 100 // max(total, 1)
+        if pct != ultimo[0]:
+            ultimo[0] = pct
+            _emit({"type": "acervo-progresso", "feitos": feitos, "total": total})
+
+    cfg = Config.load()
+    _emit({"type": "acervo", "itens": conferir(Database(cfg.cache_path / "index.db"), andou)})
+
+
+def _acervo_acertar(episode_id: int) -> None:
+    from .config import Config
+    from .storage.acervo import acertar_tempos
+    from .storage.copias import copia_do_dia
+    from .storage.db import Database
+
+    cfg = Config.load()
+    banco = cfg.cache_path / "index.db"
+    try:
+        copia_do_dia(banco)
+    except Exception as e:  # noqa: BLE001 -- a cópia é uma garantia a mais
+        print(f"[acervo] copia do banco falhou: {e}", flush=True)
+    try:
+        r = acertar_tempos(Database(banco), episode_id)
+    except (ValueError, OSError) as e:
+        _emit({"type": "acervo-acertado", "ok": False, "message": str(e)})
+        return
+    _emit({"type": "acervo-acertado", "ok": True, **r})
+
+
 def _set_season(episode_ids: list[int], season: int, aplicar_agora: bool) -> None:
     """Muda a temporada de um ou vários episódios.
 
@@ -1892,6 +1929,32 @@ def _to_broll(ids: list[int], aplicar_agora: bool, titulos_json: str = "") -> No
     _emit({"type": "to-broll", "aplicado": aplicar_agora and plano.pode, **plano.payload()})
 
 
+def _adiantar_cortes(video: str, midia: str) -> None:
+    from . import adiantado
+    from .config import Config
+    from .pipeline import chave_do_corte
+
+    _baixar_prioridade()
+    cfg = Config.load()
+    cfg.media_kind = "live" if midia == "live" else "anime"
+    feito = adiantado.adiantar(cfg.cache_path, Path(video), chave_do_corte(cfg))
+    _emit({"type": "adiantado", "feito": feito})
+
+
+def _baixar_prioridade() -> None:
+    """O que roda em segundo plano não pode atrasar o episódio da vez. Os
+    ffmpeg que este processo abrir herdam a prioridade."""
+    try:
+        import ctypes
+
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k.SetPriorityClass(k.GetCurrentProcess(), 0x00004000)  # BELOW_NORMAL
+    except Exception:  # noqa: BLE001 -- sem isto só fica menos educado
+        pass
+
+
 def _run() -> int:
     req = _read_request()
     # Depois de ter a requisição, ninguém mais deve enxergar o pipe como
@@ -1905,7 +1968,9 @@ def _run() -> int:
     threading.Thread(target=_watch_stdin, args=(cancel,), daemon=True).start()
 
     from .config import Config
-    from .pipeline_types import AIMode, AnimeNotFoundError, InsufficientRefsError
+    from .pipeline_types import (
+        AIMode, AnimeNotFoundError, EpisodeExistsError, InsufficientRefsError,
+    )
     from .video_ingest import EpisodeInfo
 
     cfg = Config.load()
@@ -1929,6 +1994,7 @@ def _run() -> int:
         output_folder=str(req.get("outputFolder", "") or ""),
         titulo=str(req.get("titulo", "") or "").strip(),
         origem=str(req.get("origem", "") or "").strip(),
+        conferir_ocupado=bool(req.get("checkExisting", False)),
     )
     if info.kind == "BROLL":
         _numerar_broll(cfg, info)
@@ -1984,6 +2050,9 @@ def _run() -> int:
         return 0
     except AnimeNotFoundError as e:
         _emit({"type": "needs-input", "kind": "anime-not-found", "message": str(e)})
+        return 0
+    except EpisodeExistsError as e:
+        _emit({"type": "needs-input", "kind": "episode-exists", "message": str(e)})
         return 0
     except InsufficientRefsError as e:
         _emit(
@@ -2156,6 +2225,10 @@ def main(argv: list[str] | None = None) -> int:
         if mode == "parse":
             _parse(args[1])
             return 0
+        if mode == "adiantar-cortes":
+            # adiantar-cortes <vídeo> [anime|live] — ver adiantado.py
+            _adiantar_cortes(args[1], args[2] if len(args) > 2 else "anime")
+            return 0
         if mode == "skip-ranges":
             _skip_ranges(args[1])
             return 0
@@ -2289,6 +2362,13 @@ def main(argv: list[str] | None = None) -> int:
         if mode == "espaco-conferir":
             # espaco-conferir <id,id,...>
             _espaco_conferir([int(x) for x in args[1].split(",") if x.strip()])
+            return 0
+        if mode == "acervo-conferir":
+            _acervo_conferir()
+            return 0
+        if mode == "acervo-acertar":
+            # acervo-acertar <id> — ver storage/acervo.acertar_tempos
+            _acervo_acertar(int(args[1]))
             return 0
         if mode == "to-broll":
             # to-broll <id,id,...> [apply] [titulos.json]
