@@ -16,6 +16,7 @@ As travas, porque apagar o original não tem volta pelo app:
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 #: pode sair.
@@ -158,6 +159,7 @@ def conferir(db, ids: list[int], ao_andar=None) -> tuple[list[dict], list[dict]]
     from concurrent.futures import ThreadPoolExecutor
 
     from .. import clipes as conf
+    from .. import legendas
     from ..keyframe_extractor import clipe_inteiro
 
     def olhar(c: tuple[Path, float]) -> str:
@@ -179,6 +181,12 @@ def conferir(db, ids: list[int], ao_andar=None) -> tuple[list[dict], list[dict]]
                     r["estado"] = FALTA_CORTE
                 elif conf.pasta_trocada(vistos.count(TROCADO), len(vistos)):
                     r["estado"] = TROCADO
+                else:
+                    # As falas só existem dentro do original: é agora ou nunca.
+                    try:
+                        legendas.guardar(r["source"], raiz)
+                    except Exception as e:  # noqa: BLE001 -- não segura a limpeza
+                        print(f"[espaco] legenda nao guardada: {e}", file=sys.stderr, flush=True)
             if ao_andar is not None:
                 ao_andar(n, len(pedidos))
     # Um clipe estragado segura o vídeo inteiro, mesmo pro outro registro.

@@ -1330,6 +1330,37 @@ def _tag_shot(shot_ids: list[int], character_id: int, remover: bool) -> None:
     _emit({"type": "tag-shot", **payload})
 
 
+def _tag_desfazer(antes_json: str) -> None:
+    """Devolve as marcações que um "não é ele" tirou (ver marcar.desfazer)."""
+    from .config import Config
+    from .storage.db import Database
+    from .storage.marcar import desfazer
+
+    db = Database(Config.load().cache_path / "index.db")
+    _emit({"type": "tag-desfazer", "count": desfazer(db, json.loads(antes_json))})
+
+
+def _mesmo_rosto(character_id: int, episode_id: int, agora: list[int]) -> None:
+    """As outras cenas com o rosto que a pessoa disse não ser deste
+    personagem, neste e nos outros episódios do anime. Só lê."""
+    from .config import Config
+    from .matching.licoes import mesmo_rosto
+    from .storage.db import Database
+    from .storage.personagens import cenas_de
+
+    cfg = Config.load()
+    db = Database(cfg.cache_path / "index.db")
+    achadas = {a["shotId"]: a["deAgora"] for a in mesmo_rosto(db, character_id, episode_id, agora)}
+    cenas = [c for c in cenas_de(db, cfg.output_dir, [character_id]) if c["id"] in achadas] if achadas else []
+    # Deste episódio primeiro: é o que está na tela dela.
+    cenas.sort(key=lambda c: (c["episodeId"] != episode_id, c["season"], c["episode"], c["idx"]))
+    _emit({
+        "type": "mesmo-rosto",
+        "outputDir": str(cfg.output_dir),
+        "shots": [{**c, "favorite": False, "deAgora": achadas[c["id"]]} for c in cenas],
+    })
+
+
 def _tag_shot_new(shot_ids: list[int], nome: str) -> None:
     """Marca as cenas com um personagem que ainda não existe (criado aqui)."""
     from .config import Config
@@ -1369,12 +1400,27 @@ def _cenas_buscar(pedido_json: str) -> None:
                                              use_cuda=cfg.use_cuda)
         return modelo["clip"]
 
-    r = buscar(
-        db, cfg.output_dir, [int(i) for i in pedido.get("episodios") or []],
-        str(pedido.get("consulta") or ""), str(pedido.get("ordem") or "relevancia"),
-        int(pedido.get("limite") or 300), engine,
-        lambda feitos, total: _emit({"type": "cenas-progresso", "feitos": feitos, "total": total}),
-    )
+    ids = [int(i) for i in pedido.get("episodios") or []]
+    consulta, limite = str(pedido.get("consulta") or ""), int(pedido.get("limite") or 300)
+
+    def andar(feitos: int, total: int) -> None:
+        _emit({"type": "cenas-progresso", "feitos": feitos, "total": total})
+
+    if pedido.get("ordem") == "fala":
+        from .legendas import buscar as buscar_fala
+
+        def completar(r: dict) -> dict:
+            fav = db.favorite_shot_ids()
+            return {"outputDir": str(cfg.output_dir), "consultaEn": "", "personagens": [], **r,
+                    "shots": [{**s, "favorite": s["id"] in fav} for s in r["shots"]]}
+
+        r = buscar_fala(db, cfg.output_dir, ids, consulta, limite, andar,
+                        lambda p: _emit({"type": "cenas-parcial", **completar(p)}))
+        _emit({"type": "cenas-resultado", **completar(r)})
+        return
+    else:
+        r = buscar(db, cfg.output_dir, ids, consulta, str(pedido.get("ordem") or "relevancia"),
+                   limite, engine, andar)
     favoritas = db.favorite_shot_ids()
     r["shots"] = [{**s, "favorite": s["id"] in favoritas} for s in r["shots"]]
     _emit({"type": "cenas-resultado", "outputDir": str(cfg.output_dir), **r})
@@ -1386,6 +1432,7 @@ def _repescar(episode_ids: list[int]) -> None:
 
     from .config import Config
     from .matching.ccip import CcipEngine
+    from .matching.licoes import proibidos
     from .matching.repescagem import Repescador, anime_do_episodio, bloqueios, gravar
     from .storage.db import Database
 
@@ -1409,7 +1456,8 @@ def _repescar(episode_ids: list[int]) -> None:
             else:
                 if anime_id not in repescadores:
                     repescadores[anime_id] = Repescador(db, anime_id, engine)
-                achadas, palpites = repescadores[anime_id].repescar(ep, bloqueios(db, ep))
+                achadas, palpites = repescadores[anime_id].repescar(
+                    ep, bloqueios(db, ep) | set(proibidos(db, ep)))
                 gravar(db, ep, achadas, palpites, organizar=True)
         except Exception as e:  # um episódio quebrado não para os outros
             print(f"[repescar] episódio {ep}: {e}", file=sys.stderr, flush=True)
@@ -2317,6 +2365,14 @@ def main(argv: list[str] | None = None) -> int:
                 int(args[2]),
                 remover=(len(args) > 3 and args[3] == "remove"),
             )
+            return 0
+        if mode == "tag-desfazer":
+            _tag_desfazer(args[1])
+            return 0
+        if mode == "mesmo-rosto":
+            # mesmo-rosto <personagem> <episódio> [cenas tiradas agora]
+            _mesmo_rosto(int(args[1]), int(args[2]),
+                         [int(x) for x in (args[3] if len(args) > 3 else "").split(",") if x])
             return 0
         if mode == "cenas-buscar":
             # cenas-buscar <pedido em JSON>

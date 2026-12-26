@@ -68,12 +68,16 @@ def marcar_varias(
     esperar minutos por um trabalho de milissegundos.
     """
     ultimo: dict = {}
+    antes: list[list] = []
     feitas = 0
     episodios: set[int] = set()
     for sid in shot_ids:
         try:
             ultimo = marcar(db, sid, character_id, remover)
             feitas += 1
+            era = ultimo.pop("era", None)
+            if era:
+                antes.append(era)
         except ErroDeMarcacao:
             # Uma cena que sumiu no meio do caminho não derruba as outras.
             continue
@@ -86,7 +90,56 @@ def marcar_varias(
     # aqui. Uma vez por episódio, depois de todas as cenas.
     for ep in episodios:
         atualizar_personagens_do_json(db, ep)
-    return {**ultimo, "count": feitas}
+    return {**ultimo, "count": feitas, "antes": antes}
+
+
+def desfazer(db: Database, antes: list[list]) -> int:
+    """Põe de volta como estava: `antes` é o que `marcar_varias` respondeu,
+    um [cena, personagem, marca, decisão] por cena (ver `_como_esta`). A
+    correção desfeita é esquecida — não ensina mais nada."""
+    episodios: set[int] = set()
+    feitas = 0
+    for sid, cid, marca, decisao in reversed(antes):
+        cena, quem = db.shot_context(int(sid)), db.character_row(int(cid))
+        if not cena or not quem:
+            continue
+        ep = int(cena["episode_id"])
+        with db.connect() as c:
+            c.execute("DELETE FROM manual_override WHERE episode_id=? AND shot_idx=? AND character_id=?",
+                      (ep, int(cena["idx"]), int(cid)))
+            if decisao:
+                c.execute("INSERT INTO manual_override"
+                          "(episode_id, shot_idx, character_id, action, confidence, licao) VALUES(?,?,?,?,?,?)",
+                          (ep, int(cena["idx"]), int(cid), *decisao))
+            c.execute("DELETE FROM shot_character WHERE shot_id=? AND character_id=?", (int(sid), int(cid)))
+            if marca:
+                c.execute("INSERT INTO shot_character"
+                          "(shot_id, character_id, confidence, reviewed, approved) VALUES(?,?,?,?,?)",
+                          (int(sid), int(cid), *marca))
+        raiz = Path(str(cena["output_root"] or ""))
+        arquivo = raiz / str(cena["file"] or "")
+        if not marca:
+            _desfazer_pasta(raiz, str(quem["name"]), arquivo.name)
+        elif arquivo.is_file():
+            organize_by_character(arquivo, raiz, [str(quem["name"])])
+        episodios.add(ep)
+        feitas += 1
+    for ep in episodios:
+        atualizar_personagens_do_json(db, ep)
+    return feitas
+
+
+def _como_esta(db: Database, cena: dict, shot_id: int, cid: int) -> list:
+    """[cena, personagem, marca, decisão] de agora, pro `desfazer`."""
+    with db.connect() as c:
+        marca = c.execute(
+            "SELECT confidence, reviewed, approved FROM shot_character "
+            "WHERE shot_id=? AND character_id=?", (shot_id, cid)).fetchone()
+        decisao = c.execute(
+            "SELECT action, confidence, licao FROM manual_override "
+            "WHERE episode_id=? AND shot_idx=? AND character_id=?",
+            (int(cena["episode_id"]), int(cena["idx"]), cid)).fetchone()
+    return [shot_id, cid, list(marca) if marca else None, list(decisao) if decisao else None]
 
 
 def marcar_por_nome(db: Database, shot_ids: list[int], nome: str) -> dict:
@@ -122,9 +175,10 @@ def marcar(db: Database, shot_id: int, character_id: int, remover: bool = False)
     raiz = Path(str(cena["output_root"] or ""))
     arquivo = raiz / str(cena["file"] or "")
 
+    era = _como_esta(db, cena, shot_id, cid)
     if remover:
         db.remove_shot_character(shot_id, cid)
-        db.record_manual(int(cena["episode_id"]), int(cena["idx"]), cid, "block")
+        db.record_manual(int(cena["episode_id"]), int(cena["idx"]), cid, "block", licao=True)
         _desfazer_pasta(raiz, nome, arquivo.name)
     else:
         db.assign_character_manual(shot_id, cid, 1.0)
@@ -142,6 +196,7 @@ def marcar(db: Database, shot_id: int, character_id: int, remover: bool = False)
         "characterId": cid,
         "character": nome,
         "tagged": not remover,
+        "era": era,
         "characters": [
             {"id": int(c["id"]), "name": str(c["name"]), "confidence": c["confidence"]}
             for c in db.characters_in_shot(shot_id)
@@ -197,7 +252,7 @@ def remover_personagem(db: Database, episode_id: int, character_id: int) -> dict
             continue
         raiz = Path(str(cena["output_root"] or "")) or None
         db.remove_shot_character(int(c["id"]), character_id)
-        db.record_manual(episode_id, int(cena["idx"]), character_id, "block")
+        db.record_manual(episode_id, int(cena["idx"]), character_id, "block", licao=True)
         if raiz and raiz.name:
             _desfazer_pasta(raiz, nome, Path(str(cena["file"] or "")).name)
     atualizar_personagens_do_json(db, episode_id)

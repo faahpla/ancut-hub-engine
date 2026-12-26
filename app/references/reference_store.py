@@ -5,12 +5,12 @@ from pathlib import Path
 
 import shutil
 
-import cv2
 import httpx
 
 from ..providers.anime_provider import AnimeBundle, CharacterRef
+from .fotos_vistas import COLORIDA, MONO, FotosVistas
 from .image_downloader import _HEADERS, _name_for, download_to
-from .image_filters import HASH_FILENAME, PLACEHOLDERS, is_monochrome
+from .image_filters import HASH_FILENAME, PLACEHOLDERS
 
 
 _SAFE = re.compile(r'[<>:"/\\|?*]')
@@ -86,10 +86,14 @@ class ReferenceStore:
         Danbooru when a Jikan-only version was cached.
         """
         out: dict[str, list[Path]] = {}
+        vistas = FotosVistas(self.anime_dir(cache_id))
         with httpx.Client(timeout=20.0, follow_redirects=True, headers=_HEADERS) as client:
             for i, ch in enumerate(bundle.characters, 1):
                 d = self.character_dir(cache_id, ch.name)
                 filtered_dir = d / "_filtered"
+
+                if d.exists():
+                    vistas.conferir([f for f in d.rglob("*") if HASH_FILENAME.match(f.name)])
 
                 # Migrate any pre-existing monochrome files in the main folder
                 # into the _filtered subfolder. One-time cleanup per run.
@@ -101,8 +105,7 @@ class ReferenceStore:
                             continue
                         if not HASH_FILENAME.match(existing.name):
                             continue  # user-added, don't touch
-                        img = cv2.imread(str(existing))
-                        if img is not None and is_monochrome(img):
+                        if vistas.veredito(existing) == MONO:
                             filtered_dir.mkdir(exist_ok=True)
                             try:
                                 shutil.move(str(existing), str(filtered_dir / existing.name))
@@ -119,21 +122,21 @@ class ReferenceStore:
                     if filtrada.exists():
                         # O filtro antigo jogava fora arte colorida em fundo
                         # branco; a que hoje passa volta pra pasta.
-                        img = cv2.imread(str(filtrada))
-                        if img is None or is_monochrome(img):
+                        if vistas.veredito(filtrada) != COLORIDA:
                             continue
                         try:
                             shutil.move(str(filtrada), str(d / name))
                         except OSError:
                             continue
-                    p = download_to(url, d, client=client)
+                    if vistas.morto(url) and not (d / name).exists():
+                        continue
+                    p = download_to(url, d, client=client, nao_existe=vistas.morreu)
                     if p is None:
                         continue
                     if p.name.lower() in PLACEHOLDERS:
                         continue  # "NO IMAGE" da AniList (catálogo em cache antigo)
                     downloaded += 1
-                    img = cv2.imread(str(p))
-                    if img is not None and is_monochrome(img):
+                    if vistas.veredito(p) == MONO:
                         filtered_mono += 1
                         filtered_dir.mkdir(exist_ok=True)
                         try:
@@ -162,6 +165,7 @@ class ReferenceStore:
                         f"Refs ({i}/{len(bundle.characters)}): {ch.name} "
                         f"= {len(paths)} ({downloaded} do catálogo{suffix})"
                     )
+        vistas.salvar()
         return out
 
     def list_references(self, cache_id: str, character_name: str) -> list[Path]:

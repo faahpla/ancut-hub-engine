@@ -236,6 +236,11 @@ class Database:
             c.execute("ALTER TABLE episode ADD COLUMN titulo TEXT")
         if "origem" not in cols:
             c.execute("ALTER TABLE episode ADD COLUMN origem TEXT")
+        # `licao`: a pessoa disse "não é ele" (e não só tirou o clipe da
+        # pasta). Só esses ensinam os outros episódios — ver matching/licoes.
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(manual_override)")}
+        if cols and "licao" not in cols:
+            c.execute("ALTER TABLE manual_override ADD COLUMN licao INTEGER")
 
     @staticmethod
     def _backup_before_rebuild(c: sqlite3.Connection) -> None:
@@ -1158,16 +1163,18 @@ class Database:
         character_id: int,
         action: str,
         confidence: float | None = None,
+        licao: bool = False,
     ) -> None:
         """Grava uma decisão manual ('add' ou 'block') pra cena shot_idx.
+        `licao`: vale como exemplo pros outros episódios (matching/licoes).
         REPLACE: a decisão mais recente pro mesmo par vence (ex.: removeu,
         depois moveu de volta → o 'add' substitui o 'block')."""
         with self.connect() as c:
             c.execute(
                 "INSERT OR REPLACE INTO manual_override"
-                "(episode_id, shot_idx, character_id, action, confidence) "
-                "VALUES(?,?,?,?,?)",
-                (episode_id, shot_idx, character_id, action, confidence),
+                "(episode_id, shot_idx, character_id, action, confidence, licao) "
+                "VALUES(?,?,?,?,?,?)",
+                (episode_id, shot_idx, character_id, action, confidence, 1 if licao else None),
             )
 
     def clear_manual_overrides(self, episode_id: int) -> None:

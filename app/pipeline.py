@@ -2106,7 +2106,8 @@ class Pipeline:
                   f"vai pra pasta '{pasta}'.", flush=True)
         return titulo
 
-    def _repescar(self, cb: ProgressCb, episode_id: int, benchmark: bool = False) -> None:
+    def _repescar(self, cb: ProgressCb, episode_id: int, benchmark: bool = False,
+                  nao_pode: set[tuple[int, int]] | None = None) -> None:
         """Marca as cenas com rosto que ficaram sem ninguém, se for seguro.
 
         Ver `matching/repescagem.py`. Sem o CCIP (não baixou, sem internet na
@@ -2152,7 +2153,8 @@ class Pipeline:
                 cache.sujo = cache.sujo or bool(adiantado.vet)
             # No benchmark a curadoria é o gabarito: não entra (ver run()).
             achadas, palpites = rep.repescar(
-                episode_id, set() if benchmark else bloqueios(self.db, episode_id)
+                episode_id,
+                set() if benchmark else bloqueios(self.db, episode_id) | (nao_pode or set()),
             )
             gravar(self.db, episode_id, achadas, palpites, organizar=False)
         except Exception as e:  # repescar é bônus: não derruba a análise
@@ -2188,6 +2190,7 @@ class Pipeline:
         benchmark: bool = False,
         weak_names: set[str] | None = None,
         descoberta: bool = False,
+        batizados: set[int] | None = None,
     ) -> PipelineResult:
         """Shared end-of-pipeline stage for both CLIP and AI paths:
           - drop characters below min_shots_per_character (cleans DB too)
@@ -2307,6 +2310,17 @@ class Pipeline:
             )
             cb("organize", -1.0, f"Curadoria manual: {n_block + n_add} decisões reaplicadas")
 
+        # O que ela já corrigiu em outros episódios deste anime vale aqui
+        # (matching/licoes). No benchmark a curadoria é o gabarito: não entra.
+        nao_pode: set[tuple[int, int]] = set()
+        if not benchmark and cfg.media_kind != "live":
+            try:
+                from .matching.licoes import aplicar as aplicar_licoes
+
+                nao_pode = set(aplicar_licoes(self.db, episode_id, batizados))
+            except Exception as e:  # noqa: BLE001 -- é uma ajuda, não derruba a análise
+                print(f"[CorteCenas] Correções anteriores não aplicadas: {e}", flush=True)
+
         # Depois da curadoria: o que a pessoa marcou entra no banco de rostos
         # da repescagem, e o que ela tirou não volta.
         #
@@ -2325,7 +2339,7 @@ class Pipeline:
                 name="indice", daemon=True,
             )
             indice.start()
-        self._repescar(cb, episode_id, benchmark)
+        self._repescar(cb, episode_id, benchmark, nao_pode)
         if indice is not None:
             if indice.is_alive():
                 cb("organize", -1.0, "Preparando a busca por cena...")
@@ -3154,6 +3168,12 @@ class Pipeline:
             characters_json=chars_json,
             refs_dir=str(store.anime_dir(result.cache_id) / "characters"),
             descoberta=True,
+            # Quem ela nomeou agora. O nome que o app preencheu sozinho (a
+            # Análise rápida inteira) não conta: ali a correção antiga vale.
+            batizados={
+                name_to_id[n] for n, gs in by_name.items()
+                if not all(g.known and g.suggested_name == n for g in gs)
+            },
         )
 
     def _deteccao_por_tras(self, info: EpisodeInfo) -> "_Deteccao | None":
@@ -3323,6 +3343,12 @@ class Pipeline:
 
         for d in (shots_dir, keyframes_dir, metadata_dir):
             d.mkdir(parents=True, exist_ok=True)
+
+        # As falas ficam guardadas com o episódio: o vídeo pode ser apagado
+        # depois, e é delas que a busca por fala vive (ver legendas.py).
+        from .legendas import guardar_por_tras
+
+        guardar_por_tras(info.source, episode_root)
 
         bounds_cache = metadata_dir / "shot_bounds.json"
         shots: list[ShotBounds] | None = self._bounds_do_cache(bounds_cache, info)

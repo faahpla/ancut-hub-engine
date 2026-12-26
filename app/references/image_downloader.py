@@ -19,7 +19,10 @@ def _name_for(url: str) -> str:
     return f"{h}{ext}"
 
 
-def download_to(url: str, dest_dir: Path, client: httpx.Client | None = None) -> Path | None:
+def download_to(url: str, dest_dir: Path, client: httpx.Client | None = None,
+                nao_existe=None) -> Path | None:
+    """`nao_existe(url)` é chamado quando o site diz que a imagem não existe
+    mais (404/410) — diferente de cair a internet, que não quer dizer nada."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     name = _name_for(url)
     dest = dest_dir / name
@@ -30,6 +33,8 @@ def download_to(url: str, dest_dir: Path, client: httpx.Client | None = None) ->
     c = client or httpx.Client(timeout=20.0, headers=_HEADERS, follow_redirects=True)
     try:
         r = c.get(url)
+        if r.status_code in (404, 410) and nao_existe is not None:
+            nao_existe(url)
         if r.status_code != 200 or not r.content:
             return None
         dest.write_bytes(r.content)

@@ -74,9 +74,22 @@ def _faixas(video: Path) -> list[dict]:
         return []
 
 
+#: Faixas que `legendas.py` já leu neste processo: não se atravessa o arquivo
+#: duas vezes pela mesma legenda.
+_LIDAS: dict[tuple[str, int], str] = {}
+
+
+def lembrar(video: Path, indice: int, texto: str) -> None:
+    if len(_LIDAS) > 8:
+        _LIDAS.clear()
+    _LIDAS[(str(video).lower(), int(indice))] = texto
+
+
 def _extrair(video: Path, indice: int) -> str:
     from .ffmpeg_locate import ffmpeg_binary
 
+    if (str(video).lower(), int(indice)) in _LIDAS:
+        return _LIDAS[(str(video).lower(), int(indice))]
     try:
         r = subprocess.run(
             [str(ffmpeg_binary()), "-v", "error", "-i", str(video), "-map", f"0:{indice}",
