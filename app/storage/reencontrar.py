@@ -233,3 +233,35 @@ def tirar_sobras(db: Database, pastas) -> list[dict]:
         print(f"[Biblioteca] sobra tirada do histórico: {antiga} (o episódio está em {dono['output_root']})",
               flush=True)
     return tiradas
+
+
+def disco_desligado(raiz: Path | str) -> bool:
+    """O HD (ou a pasta de rede) desta pasta não está ligado agora?
+
+    Aí a pasta não sumiu: só não dá pra ver. Tirar do histórico um acervo
+    inteiro porque o HD externo estava fora da tomada não teria volta.
+    """
+    ancora = Path(str(raiz)).anchor
+    return bool(ancora) and not Path(ancora).exists()
+
+
+def tirar_sumidos(db: Database, episode_ids: list[int]) -> dict:
+    """Tira do histórico os episódios cuja pasta já não existe, de uma vez.
+
+    Só mexe no banco: nenhum arquivo é tocado. Cada pasta é olhada de novo
+    aqui, e não na hora em que a lista foi montada: a que voltou fica, e a que
+    está num disco desligado também.
+    """
+    tirar: list[int] = []
+    voltaram = desligados = 0
+    for r in db.episodes_by_ids(episode_ids):
+        raiz = str(r["output_root"] or "")
+        if not raiz or Path(raiz).is_dir():
+            voltaram += 1
+        elif disco_desligado(raiz):
+            desligados += 1
+        else:
+            tirar.append(int(r["id"]))
+    if tirar:
+        db.delete_episodes(tirar)
+    return {"tirados": len(tirar), "voltaram": voltaram, "desligados": desligados}

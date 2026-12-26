@@ -719,18 +719,23 @@ class Database:
         sobreviver a ele — pior, reapareceria se o mesmo episódio fosse
         analisado de novo.
         """
+        self.delete_episodes([episode_id])
+
+    def delete_episodes(self, episode_ids: list[int]) -> None:
+        """Vários de uma vez, na mesma transação: ou saem todos, ou nenhum."""
         with self.connect() as c:
-            c.execute(
-                "DELETE FROM shot_character WHERE shot_id IN "
-                "(SELECT id FROM shot WHERE episode_id=?)",
-                (episode_id,),
-            )
-            c.execute("DELETE FROM shot WHERE episode_id=?", (episode_id,))
-            try:
-                c.execute("DELETE FROM manual_override WHERE episode_id=?", (episode_id,))
-            except sqlite3.OperationalError:
-                pass  # banco anterior a esta tabela
-            c.execute("DELETE FROM episode WHERE id=?", (episode_id,))
+            for episode_id in episode_ids:
+                c.execute(
+                    "DELETE FROM shot_character WHERE shot_id IN "
+                    "(SELECT id FROM shot WHERE episode_id=?)",
+                    (episode_id,),
+                )
+                c.execute("DELETE FROM shot WHERE episode_id=?", (episode_id,))
+                try:
+                    c.execute("DELETE FROM manual_override WHERE episode_id=?", (episode_id,))
+                except sqlite3.OperationalError:
+                    pass  # banco anterior a esta tabela
+                c.execute("DELETE FROM episode WHERE id=?", (episode_id,))
 
     def set_episode_broll(self, episode_id: int, titulo: str, origem: str) -> None:
         """Título e link de origem de um B-roll. Vazio não apaga o que havia:

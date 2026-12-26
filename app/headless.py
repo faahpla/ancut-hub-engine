@@ -479,6 +479,7 @@ def _recent() -> None:
 
     marcadas = marcadas_por_episodio(db)
     from .storage.metadata_writer import marcar_broll_no_json
+    from .storage.reencontrar import disco_desligado
 
     episodes = []
     # Sem limite: isto alimenta a Biblioteca, que é o acervo inteiro. Com o
@@ -513,6 +514,8 @@ def _recent() -> None:
                     "kind": e["kind"],
                     "titulo": e.get("titulo") or "",
                     "episodeRoot": str(root),
+                    # HD externo fora da tomada não é episódio apagado.
+                    "desligado": disco_desligado(root),
                 }
             )
             continue
@@ -1670,6 +1673,16 @@ def _delete_episode(episode_id: int, aplicar_agora: bool) -> None:
     })
 
 
+def _tirar_sumidos(episode_ids: list[int]) -> None:
+    """Tira do histórico os episódios sem pasta no disco. Não apaga arquivo."""
+    from .config import Config
+    from .storage.db import Database
+    from .storage.reencontrar import tirar_sumidos
+
+    db = Database(Config.load().cache_path / "index.db")
+    _emit({"type": "tirar-sumidos", **tirar_sumidos(db, episode_ids)})
+
+
 def _espaco() -> None:
     """Quais vídeos originais já podem sair do disco. Não apaga nada."""
     from .config import Config
@@ -2394,6 +2407,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if mode == "delete-episode":
             _delete_episode(int(args[1]), aplicar_agora=(len(args) > 2 and args[2] == "apply"))
+            return 0
+        if mode == "tirar-sumidos":
+            # tirar-sumidos <id,id,...>
+            _tirar_sumidos([int(x) for x in args[1].split(",") if x.strip()])
             return 0
         if mode == "set-season":
             # set-season <temporada> <id,id,...> [apply]
